@@ -1,18 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- System-matching palette (crDroid dark): solid dark grays, pill-like
-         radii, muted dusty-blue accent. No transparency — matches the phone's
-         quick-settings / notification shade exactly. -->
+    <!-- Refined Windows 11 Dark palette -->
     <color name="bg_deep">#101013</color>
     <color name="bg_navy">#101013</color>
-    <color name="card">#2E2E32</color>
-    <color name="card_solid">#2E2E32</color>
-    <color name="search_bg">#2E2E32</color>
+    <color name="card">#26262B</color>
+    <color name="card_solid">#242429</color>
+    <color name="surface_elevated">#323238</color>
+    <color name="stroke_subtle">#3B3B43</color>
+    <color name="search_bg">#28282E</color>
     <color name="pill_selected">#7B9BD4</color>
-    <color name="pill_normal">#2E2E32</color>
+    <color name="pill_normal">#28282E</color>
     <color name="accent_blue">#7B9BD4</color>
+    <color name="accent_blue_soft">#267B9BD4</color>
     <color name="text_white">#FFFFFF</color>
     <color name="text_gray">#A8A8AD</color>
-    <color name="taskbar_bg">#2E2E32</color>
-    <color name="divider">#1F2937</color>
+    <color name="text_muted">#74747B</color>
+    <color name="taskbar_bg">#E6222227</color>
+    <color name="divider">#35353C</color>
+    <color name="danger_red">#E57373</color>
 </resources>

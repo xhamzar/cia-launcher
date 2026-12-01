@@ -17,16 +17,17 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
-import android.widget.ImageView
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.Dispatchers
@@ -37,62 +38,68 @@ class AppDrawerActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_FOCUS_SEARCH = "focus_search"
-        const val TAB_COUNT = 4 // Semua, Sosial, Alat, Game
+        const val TAB_COUNT = 4
     }
 
     private lateinit var searchInput: EditText
-    private lateinit var clearBtn: ImageView
+    private lateinit var clearBtn: ImageButton
+    private lateinit var viewModeBtn: ImageButton
     private lateinit var appList: RecyclerView
     private lateinit var alphaIndex: LinearLayout
-    private lateinit var hiddenBtn: ImageView
+    private lateinit var alphaBubble: TextView
+    private lateinit var hiddenBtn: ImageButton
     private lateinit var adapter: DrawerAdapter
 
     private var allApps: List<AppEntry> = emptyList()
     private var currentTab = AppRepository.TAB_ALL
     private var query = ""
+    private var gridMode = false
 
     private val tabViews = mutableListOf<TextView>()
     private val alphaLetters = listOf('#') + ('A'..'Z')
 
-    /** Refresh daftar aplikasi setiap ada aplikasi yang dihapus. */
-    private val uninstallReceiver = object : BroadcastReceiver() {
+    private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_PACKAGE_REMOVED) reloadApps()
+            AppRepository.invalidate()
+            reloadApps()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = ContextCompat.getColor(this, R.color.bg_deep)
         setContentView(R.layout.activity_app_drawer)
 
         searchInput = findViewById(R.id.search_input)
         clearBtn = findViewById(R.id.btn_clear_search)
+        viewModeBtn = findViewById(R.id.btn_view_mode)
         appList = findViewById(R.id.app_list)
         alphaIndex = findViewById(R.id.alpha_index)
+        alphaBubble = findViewById(R.id.alpha_bubble)
         hiddenBtn = findViewById(R.id.btn_hidden_apps)
         hiddenBtn.setOnClickListener { showHiddenApps() }
 
-        // Swipe gestures are handled by DrawerRootLayout (whole screen):
-        //  - horizontal swipe anywhere -> switch category tab
-        //  - pull DOWN while the list is at the very top -> close drawer
-        // Taps, vertical scrolling and the A-Z strip are never stolen.
         val drawerRoot: DrawerRootLayout = findViewById(R.id.drawer_root)
         val density = resources.displayMetrics.density
         val baseTopPad = (12 * density).toInt()
+        val baseListBottom = (24 * density).toInt()
         ViewCompat.setOnApplyWindowInsetsListener(drawerRoot) { v, insets ->
             val sb = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
+            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
             v.setPadding(v.paddingLeft, sb + baseTopPad, v.paddingRight, v.paddingBottom)
+            appList.setPadding(
+                appList.paddingLeft,
+                appList.paddingTop,
+                appList.paddingRight,
+                baseListBottom + nav
+            )
             insets
         }
         drawerRoot.exclusionView = alphaIndex
         drawerRoot.callbacks = object : DrawerRootLayout.Callbacks {
             override fun isAtTop(): Boolean = !appList.canScrollVertically(-1)
-            // Pull-down gesture: DrawerRootLayout already slid the content
-            // off-screen, so finish with NO system animation — seamless.
             override fun onPullDownClose() {
                 finish()
                 overridePendingTransition(0, 0)
@@ -104,11 +111,19 @@ class AppDrawerActivity : AppCompatActivity() {
 
         adapter = DrawerAdapter(
             onAppClick = { launchApp(it) },
-            onAppLongClick = { showHideMenu(it) },
+            onAppLongClick = { showContextMenu(it) },
             onSuggestionClick = { webSearch(it) }
         )
-        appList.layoutManager = LinearLayoutManager(this)
+        gridMode = LauncherPrefs.isDrawerGridMode(this)
+        updateLayoutManagerAndIcon()
         appList.adapter = adapter
+
+        viewModeBtn.setOnClickListener {
+            gridMode = !gridMode
+            LauncherPrefs.setDrawerGridMode(this, gridMode)
+            updateLayoutManagerAndIcon()
+            applyFilter()
+        }
 
         tabViews.addAll(
             listOf(
@@ -126,6 +141,7 @@ class AppDrawerActivity : AppCompatActivity() {
             override fun afterTextChanged(s: Editable?) {
                 query = s?.toString().orEmpty()
                 clearBtn.visibility = if (query.isEmpty()) View.GONE else View.VISIBLE
+                updateLayoutManagerAndIcon()
                 applyFilter()
             }
         })
@@ -147,8 +163,6 @@ class AppDrawerActivity : AppCompatActivity() {
 
         buildAlphaIndex(emptySet())
 
-        // App list loads on Dispatchers.IO; the shared snapshot + icon cache
-        // in AppRepository make repeat opens near-instant.
         lifecycleScope.launch {
             val apps = withContext(Dispatchers.IO) { AppRepository.loadAll(packageManager) }
             allApps = apps
@@ -156,22 +170,46 @@ class AppDrawerActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateLayoutManagerAndIcon() {
+        val useGrid = gridMode && query.trim().isEmpty()
+        adapter.isGridMode = useGrid
+        viewModeBtn.setImageResource(
+            if (gridMode) R.drawable.ic_view_list else R.drawable.ic_view_grid
+        )
+        val density = resources.displayMetrics.density
+        val padStart = (8 * density).toInt()
+        val padEnd = ((if (useGrid || query.trim().isNotEmpty()) 8 else 36) * density).toInt()
+        appList.setPadding(padStart, appList.paddingTop, padEnd, appList.paddingBottom)
+
+        val currentLm = appList.layoutManager
+        if (useGrid && currentLm !is GridLayoutManager) {
+            appList.layoutManager = GridLayoutManager(this, 4)
+        } else if (!useGrid && (currentLm == null || currentLm is GridLayoutManager)) {
+            appList.layoutManager = LinearLayoutManager(this)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         findViewById<DrawerRootLayout>(R.id.drawer_root).resetGestureState()
+        val latestGridMode = LauncherPrefs.isDrawerGridMode(this)
+        if (latestGridMode != gridMode) {
+            gridMode = latestGridMode
+            updateLayoutManagerAndIcon()
+        }
         updateHiddenButton()
-        // Reload penuh: daftar bisa berubah saat drawer tidak aktif
-        // (mis. habis uninstall — broadcast PACKAGE_REMOVED terlewat
-        // kalau receiver sedang unregister).
         if (::adapter.isInitialized) reloadApps()
     }
 
     override fun onStart() {
         super.onStart()
-        val filter = IntentFilter(Intent.ACTION_PACKAGE_REMOVED).apply {
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
             addDataScheme("package")
         }
-        registerReceiver(uninstallReceiver, filter)
+        registerReceiver(packageReceiver, filter)
         registerReceiver(
             uninstallResultReceiver,
             IntentFilter("$packageName.UNINSTALL_RESULT"),
@@ -181,7 +219,7 @@ class AppDrawerActivity : AppCompatActivity() {
 
     override fun onStop() {
         try {
-            unregisterReceiver(uninstallReceiver)
+            unregisterReceiver(packageReceiver)
         } catch (_: Exception) {
         }
         try {
@@ -191,7 +229,6 @@ class AppDrawerActivity : AppCompatActivity() {
         super.onStop()
     }
 
-    /** Muat ulang daftar aplikasi dari PackageManager (mis. setelah uninstall). */
     private fun reloadApps() {
         lifecycleScope.launch {
             val apps = withContext(Dispatchers.IO) { AppRepository.loadAll(packageManager) }
@@ -207,8 +244,6 @@ class AppDrawerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        // Release drawer resources so GC can reclaim icon bitmaps and the
-        // app list when the drawer closes (RAM optimization).
         try {
             if (::adapter.isInitialized) adapter.submit(emptyList())
         } catch (_: Exception) {
@@ -224,6 +259,7 @@ class AppDrawerActivity : AppCompatActivity() {
                 this,
                 if (i == tab) R.drawable.bg_pill_selected else R.drawable.bg_pill
             )
+            tv.setTypeface(null, if (i == tab) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
         }
         applyFilter()
     }
@@ -236,9 +272,15 @@ class AppDrawerActivity : AppCompatActivity() {
         }
         val q = query.trim()
         if (q.isEmpty()) {
-            adapter.submit(buildSections(list))
-            alphaIndex.visibility = View.VISIBLE
-            buildAlphaIndex(list.map { sectionLetterOf(it.label) }.toSet())
+            if (gridMode) {
+                adapter.submit(list.map { DrawerItem.App(it) })
+                alphaIndex.visibility = View.GONE
+                alphaBubble.visibility = View.GONE
+            } else {
+                adapter.submit(buildSections(list))
+                alphaIndex.visibility = View.VISIBLE
+                buildAlphaIndex(list.map { sectionLetterOf(it.label) }.toSet())
+            }
         } else {
             val lq = q.lowercase()
             val matches = list.filter { it.label.lowercase().contains(lq) }
@@ -249,6 +291,7 @@ class AppDrawerActivity : AppCompatActivity() {
             items.add(DrawerItem.Suggestion("$q apk", "Pencarian", "$q apk"))
             adapter.submit(items)
             alphaIndex.visibility = View.GONE
+            alphaBubble.visibility = View.GONE
         }
     }
 
@@ -274,7 +317,7 @@ class AppDrawerActivity : AppCompatActivity() {
     private fun buildAlphaIndex(present: Set<Char>) {
         alphaIndex.removeAllViews()
         val accent = ContextCompat.getColor(this, R.color.accent_blue)
-        val dim = Color.parseColor("#3A4356")
+        val dim = Color.parseColor("#4A4F5A")
         for (c in alphaLetters) {
             val tv = TextView(this).apply {
                 text = c.toString()
@@ -286,83 +329,49 @@ class AppDrawerActivity : AppCompatActivity() {
             alphaIndex.addView(tv)
         }
         alphaIndex.setOnTouchListener { v, ev ->
-            if (ev.action == MotionEvent.ACTION_DOWN || ev.action == MotionEvent.ACTION_MOVE) {
-                val idx = (ev.y / v.height * alphaLetters.size).toInt()
-                    .coerceIn(0, alphaLetters.size - 1)
-                adapter.sectionPositionFor(alphaLetters[idx])?.let {
-                    appList.scrollToPosition(it)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                    val idx = (ev.y / v.height.coerceAtLeast(1) * alphaLetters.size).toInt()
+                        .coerceIn(0, alphaLetters.size - 1)
+                    val letter = alphaLetters[idx]
+                    alphaBubble.text = letter.toString()
+                    alphaBubble.visibility = View.VISIBLE
+                    adapter.sectionPositionFor(letter)?.let { pos ->
+                        (appList.layoutManager as? LinearLayoutManager)
+                            ?.scrollToPositionWithOffset(pos, 0)
+                            ?: appList.scrollToPosition(pos)
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    alphaBubble.visibility = View.GONE
                 }
             }
             true
         }
     }
 
-    /**
-     * Long-press menu on a drawer app: pin to Start, or hide it from the
-     * launcher. The launcher itself can never be hidden (otherwise there'd
-     * be no way back to this screen to unhide it).
-     */
-    private fun showHideMenu(entry: AppEntry) {
-        val items = mutableListOf<String>()
-        items.add(getString(R.string.app_info))
-        val pinned = PinnedPrefs.isPinned(this, entry.packageName)
-        items.add(
-            getString(
-                if (pinned) R.string.unpin_app else R.string.pin_app
-            )
+    private fun showContextMenu(entry: AppEntry) {
+        val sheet = AppContextSheet.newInstance(
+            packageName = entry.packageName,
+            label = entry.label,
+            source = AppContextSheet.Source.DRAWER
         )
-        val canHide = entry.packageName != packageName
-        if (canHide) items.add(getString(R.string.hide_app))
-        if (isUninstallable(this, entry.packageName)) items.add(getString(R.string.uninstall_app))
-        AlertDialog.Builder(this, R.style.Theme_CiaLauncher_Dialog)
-            .setItems(items.toTypedArray()) { _, which ->
-                val picked = items[which]
-                when {
-                    picked == getString(R.string.app_info) -> openAppInfo(this, entry.packageName)
-                    picked == getString(R.string.uninstall_app) ->
-                        confirmUninstall(this, entry.packageName, entry.label)
-                    picked == getString(R.string.pin_app) -> {
-                        PinnedPrefs.addPin(this, entry.packageName)
-                        Toast.makeText(
-                            this,
-                            getString(R.string.app_pinned, entry.label),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    picked == getString(R.string.unpin_app) -> {
-                        PinnedPrefs.removePin(this, entry.packageName)
-                        Toast.makeText(
-                            this,
-                            getString(R.string.app_unpinned, entry.label),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    else -> {
-                        HiddenAppsPrefs.hide(this, entry.packageName)
-                        applyFilter()
-                        updateHiddenButton()
-                        Toast.makeText(
-                            this,
-                            getString(R.string.app_hidden, entry.label),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }
-            }
-            .show()
+        sheet.onChanged = {
+            applyFilter()
+            updateHiddenButton()
+        }
+        sheet.show(supportFragmentManager, "app_context")
     }
 
-    /** Hasil uninstall via PackageInstaller API milik launcher sendiri. */
     private val uninstallResultReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val status = intent?.getIntExtra(
                 PackageInstaller.EXTRA_STATUS,
                 PackageInstaller.STATUS_FAILURE
             ) ?: PackageInstaller.STATUS_FAILURE
-            val pkg = intent?.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)
             when (status) {
                 PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                    // Sistem minta konfirmasi user — buka dialognya.
+                    @Suppress("DEPRECATION")
                     val confirm = intent?.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
                     if (confirm != null) startActivity(confirm)
                 }
@@ -372,6 +381,7 @@ class AppDrawerActivity : AppCompatActivity() {
                         "Terhapus.",
                         Toast.LENGTH_SHORT
                     ).show()
+                    AppRepository.invalidate()
                     reloadApps()
                 }
                 else -> {
@@ -386,7 +396,6 @@ class AppDrawerActivity : AppCompatActivity() {
         }
     }
 
-    /** Eye button: dialog listing hidden apps; tapping one unhides it. */
     private fun showHiddenApps() {
         val dialog = HiddenAppsDialog()
         dialog.onChanged = {
@@ -396,25 +405,13 @@ class AppDrawerActivity : AppCompatActivity() {
         dialog.show(supportFragmentManager, "hidden_apps")
     }
 
-    /** The eye button only appears when there is something hidden. */
     private fun updateHiddenButton() {
         hiddenBtn.visibility =
             if (HiddenAppsPrefs.getHidden(this).isEmpty()) View.GONE else View.VISIBLE
     }
 
-    private fun launchApp(entry: AppEntry) {        try {
-            val intent = entry.launchIntent
-                ?: packageManager.getLaunchIntentForPackage(entry.packageName)
-            if (intent != null) {
-                RecentAppsPrefs.record(this, entry.packageName)
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(intent)
-            } else {
-                toastNotFound()
-            }
-        } catch (_: Exception) {
-            toastNotFound()
-        }
+    private fun launchApp(entry: AppEntry) {
+        launchAppSafely(this, entry.launchIntent, entry.packageName)
     }
 
     private fun webSearch(q: String) {
@@ -426,19 +423,12 @@ class AppDrawerActivity : AppCompatActivity() {
             try {
                 val view = Intent(
                     Intent.ACTION_VIEW,
-                    android.net.Uri.parse(
-                        "https://www.google.com/search?q=" +
-                            android.net.Uri.encode(q)
-                    )
+                    Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))
                 )
                 startActivity(view)
             } catch (_: Exception) {
-                toastNotFound()
+                Toast.makeText(this, R.string.app_not_found, Toast.LENGTH_SHORT).show()
             }
         }
-    }
-
-    private fun toastNotFound() {
-        Toast.makeText(this, R.string.app_not_found, Toast.LENGTH_SHORT).show()
     }
 }

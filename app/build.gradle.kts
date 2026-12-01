@@ -17,11 +17,8 @@ android {
     }
 
     signingConfigs {
-        // Keystore permanen di project (debug.keystore) — WAJIB dipakai agar
-        // signature konsisten antar build. Keystore bawaan di /root/.android
-        // HILANG setiap VM replacement -> INSTALL_FAILED_UPDATE_INCOMPATIBLE.
-        create("ciaDebug") {
-            storeFile = file("../debug.keystore")
+        create("debugConfig") {
+            storeFile = file("${rootDir}/debug.keystore")
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
@@ -31,7 +28,7 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("ciaDebug")
+            signingConfig = signingConfigs.getByName("debugConfig")
         }
         release {
             isMinifyEnabled = false

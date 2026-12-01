@@ -48,6 +48,18 @@ object PinnedPrefs {
         }
     }
 
+    fun movePin(context: Context, packageName: String, delta: Int): Boolean {
+        val current = getPinned(context)?.toMutableList() ?: return false
+        val idx = current.indexOf(packageName)
+        if (idx < 0) return false
+        val target = idx + delta
+        if (target !in current.indices) return false
+        current.removeAt(idx)
+        current.add(target, packageName)
+        setPinned(context, current)
+        return true
+    }
+
     fun isPinned(context: Context, packageName: String): Boolean =
         getPinned(context)?.contains(packageName) == true
 }

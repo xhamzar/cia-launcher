@@ -19,12 +19,26 @@ object RecentAppsPrefs {
     /** Record a launch. Call from every launch point in the launcher. */
     fun record(context: Context, packageName: String?) {
         if (packageName.isNullOrEmpty()) return
-        if (packageName == context.packageName) return // never record ourselves
+        if (packageName == context.packageName) return
         val entries = getEntries(context).toMutableList()
         entries.removeAll { it.packageName == packageName }
         entries.add(0, Entry(packageName, System.currentTimeMillis()))
         while (entries.size > MAX) entries.removeAt(entries.size - 1)
         save(context, entries)
+    }
+
+    fun removeRecent(context: Context, packageName: String) {
+        val entries = getEntries(context).toMutableList()
+        if (entries.removeAll { it.packageName == packageName }) {
+            save(context, entries)
+        }
+    }
+
+    fun clearAll(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY)
+            .apply()
     }
 
     /** Most-recent-first list of (packageName, timestamp). */

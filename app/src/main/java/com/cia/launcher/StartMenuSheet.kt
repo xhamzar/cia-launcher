@@ -8,11 +8,14 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.NestedScrollView
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
@@ -26,9 +29,14 @@ import kotlin.math.abs
 
 class StartMenuSheet : BottomSheetDialogFragment() {
 
+    private lateinit var pinnedGrid: RecyclerView
+    private lateinit var pinnedLayoutManager: GridLayoutManager
     private lateinit var pinnedAdapter: PinnedAdapter
+    private lateinit var pinnedEmpty: TextView
     private lateinit var suggestedList: LinearLayout
     private lateinit var suggestedEmpty: TextView
+    private lateinit var footerHiddenBtn: ImageButton
+    private lateinit var footerStatusText: TextView
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -39,18 +47,29 @@ class StartMenuSheet : BottomSheetDialogFragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
-        // UI shows INSTANTLY — the grid starts empty and fills in when the
-        // (slow) PackageManager work finishes on a background thread.
-        val grid = view.findViewById<RecyclerView>(R.id.pinned_grid)
-        grid.layoutManager = GridLayoutManager(requireContext(), 4)
-        grid.setHasFixedSize(true)
+        val ctx = requireContext()
+        val footer = view.findViewById<View>(R.id.start_footer)
+        val baseFooterBottom = (14 * resources.displayMetrics.density).toInt()
+        ViewCompat.setOnApplyWindowInsetsListener(footer) { v, insets ->
+            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, baseFooterBottom + nav)
+            insets
+        }
+
+        pinnedGrid = view.findViewById(R.id.pinned_grid)
+        pinnedEmpty = view.findViewById(R.id.pinned_empty)
+        pinnedLayoutManager = GridLayoutManager(ctx, LauncherPrefs.getPinnedColumns(ctx))
+        pinnedGrid.layoutManager = pinnedLayoutManager
         pinnedAdapter = PinnedAdapter(
             emptyList(),
             onClick = { app -> launchApp(app) },
-            onLongClick = { app -> showAppMenu(app) }
+            onLongClick = { app -> showContextMenu(app, AppContextSheet.Source.START_PINNED) }
         )
-        grid.adapter = pinnedAdapter
+        pinnedGrid.adapter = pinnedAdapter
 
+        view.findViewById<View>(R.id.btn_add_pin).setOnClickListener {
+            showPinPicker()
+        }
         view.findViewById<View>(R.id.btn_all_pinned).setOnClickListener {
             openDrawer(focusSearch = false)
         }
@@ -63,6 +82,23 @@ class StartMenuSheet : BottomSheetDialogFragment() {
 
         suggestedList = view.findViewById(R.id.suggested_list)
         suggestedEmpty = view.findViewById(R.id.suggested_empty)
+        footerHiddenBtn = view.findViewById(R.id.footer_btn_hidden)
+        footerStatusText = view.findViewById(R.id.footer_default_status)
+
+        footerHiddenBtn.setOnClickListener {
+            val dialog = HiddenAppsDialog()
+            dialog.onChanged = { loadContent() }
+            dialog.show(childFragmentManager, "hidden_apps")
+        }
+        view.findViewById<View>(R.id.footer_btn_drawer).setOnClickListener {
+            openDrawer(focusSearch = false)
+        }
+        val openSettings = View.OnClickListener {
+            startActivity(Intent(ctx, LauncherSettingsActivity::class.java))
+            dismiss()
+        }
+        view.findViewById<View>(R.id.footer_btn_settings).setOnClickListener(openSettings)
+        view.findViewById<View>(R.id.footer_profile_btn).setOnClickListener(openSettings)
 
         setupSwipeUpToDrawer(view)
         loadContent()
@@ -70,19 +106,35 @@ class StartMenuSheet : BottomSheetDialogFragment() {
 
     override fun onResume() {
         super.onResume()
-        // Refresh in case pins/hidden set changed while the drawer was open.
         loadContent()
     }
 
-    /** (Re)load pinned grid + suggested rows off the main thread. */
     private fun loadContent() {
-        val view = view ?: return
+        view ?: return
+        val ctx = requireContext()
+        val desiredCols = LauncherPrefs.getPinnedColumns(ctx)
+        if (pinnedLayoutManager.spanCount != desiredCols) {
+            pinnedLayoutManager.spanCount = desiredCols
+        }
+
+        footerHiddenBtn.visibility =
+            if (HiddenAppsPrefs.getHidden(ctx).isEmpty()) View.GONE else View.VISIBLE
+
+        val isDefault = SystemActionsHelper.isDefaultLauncher(ctx)
+        footerStatusText.setText(
+            if (isDefault) R.string.status_default_short else R.string.status_non_default_short
+        )
+        footerStatusText.setTextColor(
+            ContextCompat.getColor(
+                ctx,
+                if (isDefault) R.color.accent_blue else R.color.text_gray
+            )
+        )
+
         viewLifecycleOwner.lifecycleScope.launch {
-            val ctx = requireContext()
             val pm = ctx.packageManager
             val hidden = HiddenAppsPrefs.getHidden(ctx)
 
-            // First run: compute defaults from installed apps and persist.
             var pinnedPkgs = PinnedPrefs.getPinned(ctx)
             if (pinnedPkgs == null) {
                 pinnedPkgs = withContext(Dispatchers.IO) {
@@ -94,7 +146,9 @@ class StartMenuSheet : BottomSheetDialogFragment() {
             val pinned = withContext(Dispatchers.IO) {
                 AppRepository.pinnedApps(pm, pinnedPkgs, hidden)
             }
-            if (isAdded) pinnedAdapter.submitList(pinned)
+            if (!isAdded) return@launch
+            pinnedAdapter.submitList(pinned)
+            pinnedEmpty.visibility = if (pinned.isEmpty()) View.VISIBLE else View.GONE
 
             val recent = withContext(Dispatchers.IO) {
                 AppRepository.recentApps(ctx, pm, hidden)
@@ -112,61 +166,50 @@ class StartMenuSheet : BottomSheetDialogFragment() {
         }
     }
 
-    /** Long-press on a pinned app: offer to unpin it. */
-    /**
-     * Long-press menu on a pinned app: app info (opens system Settings),
-     * unpin from Start, and uninstall (non-system apps only).
-     */
-    private fun showAppMenu(app: PinnedApp) {
-        val pkg = app.packageName ?: return
-        val ctx = requireContext()
-        val items = mutableListOf<String>()
-        items.add(getString(R.string.app_info))
-        items.add(getString(R.string.unpin_app))
-        if (isUninstallable(ctx, pkg)) items.add(getString(R.string.uninstall_app))
-        AlertDialog.Builder(ctx, R.style.Theme_CiaLauncher_Dialog)
-            .setItems(items.toTypedArray()) { _, which ->
-                when (items[which]) {
-                    getString(R.string.app_info) -> openAppInfo(ctx, pkg)
-                    getString(R.string.unpin_app) -> {
-                        PinnedPrefs.removePin(ctx, pkg)
-                        loadContent()
-                        Toast.makeText(
-                            ctx,
-                            getString(R.string.app_unpinned, app.label),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    getString(R.string.uninstall_app) ->
-                        confirmUninstall(ctx, pkg, app.label)
-                }
+    private fun showPinPicker() {
+        val dialog = AppPickerDialog()
+        dialog.onAppPicked = { pkg ->
+            val ctx = requireContext()
+            val label = AppRepository.resolveCustom(ctx.packageManager, pkg)?.label ?: pkg
+            if (PinnedPrefs.isPinned(ctx, pkg)) {
+                Toast.makeText(ctx, getString(R.string.app_pinned, label), Toast.LENGTH_SHORT).show()
+            } else {
+                PinnedPrefs.addPin(ctx, pkg)
+                Toast.makeText(ctx, getString(R.string.app_pinned, label), Toast.LENGTH_SHORT).show()
+                loadContent()
             }
-            .show()
+        }
+        dialog.show(childFragmentManager, "pin_picker")
+    }
+
+    private fun showContextMenu(app: PinnedApp, source: AppContextSheet.Source) {
+        val pkg = app.packageName ?: return
+        val sheet = AppContextSheet.newInstance(
+            packageName = pkg,
+            label = app.label,
+            source = source
+        )
+        sheet.onChanged = { loadContent() }
+        sheet.onLaunchTriggered = { dismiss() }
+        sheet.show(childFragmentManager, "app_context")
     }
 
     private fun openDrawer(focusSearch: Boolean) {
         val intent = Intent(requireContext(), AppDrawerActivity::class.java)
         intent.putExtra(AppDrawerActivity.EXTRA_FOCUS_SEARCH, focusSearch)
         startActivity(intent)
-        // Drawer rises from the bottom like a sheet; the activity underneath stays put.
         requireActivity().overridePendingTransition(R.anim.slide_in_up, R.anim.stay)
         dismiss()
     }
 
-    /**
-     * Swipe up while the start menu is open -> jump straight to the full app
-     * drawer. Only fires when the menu content cannot scroll any further
-     * down, so normal scrolling of the menu is never hijacked. Attached to
-     * both the scroll container and the pinned grid (which doesn't scroll
-     * itself) so the gesture works from anywhere in the menu.
-     */
     private fun setupSwipeUpToDrawer(root: View) {
-        val scrollView = root as? NestedScrollView ?: return
+        val scrollView = root.findViewById<NestedScrollView>(R.id.start_scroll) ?: return
         val vc = ViewConfiguration.get(requireContext())
         val density = resources.displayMetrics.density
-        val minDistance = 100 * density
-        val minVelocity = vc.scaledMinimumFlingVelocity * 4
-        val detector = GestureDetector(requireContext(),
+        val minDistance = 95 * density
+        val minVelocity = vc.scaledMinimumFlingVelocity * 3
+        val detector = GestureDetector(
+            requireContext(),
             object : GestureDetector.SimpleOnGestureListener() {
                 override fun onFling(
                     e1: MotionEvent?,
@@ -185,67 +228,78 @@ class StartMenuSheet : BottomSheetDialogFragment() {
                     }
                     return false
                 }
-            })
+            }
+        )
         val touchListener = View.OnTouchListener { _, event ->
             detector.onTouchEvent(event)
-            false // never consume: menu scrolling & taps keep working
+            false
         }
         scrollView.setOnTouchListener(touchListener)
         root.findViewById<View>(R.id.pinned_grid)?.setOnTouchListener(touchListener)
     }
 
-    /**
-     * Adds a "Disarankan" row backed by a real recently-used app.
-     * Tapping launches the app and records it as recent.
-     */
     private fun addSuggested(
         parent: LinearLayout,
         name: String,
         time: String,
         app: PinnedApp
     ) {
+        val ctx = requireContext()
         val row = layoutInflater.inflate(R.layout.item_suggested, parent, false)
         row.findViewById<TextView>(R.id.suggested_name).text = name
         row.findViewById<TextView>(R.id.suggested_time).text = time
         row.findViewById<ImageView>(R.id.suggested_icon).setImageDrawable(app.icon)
-        row.isClickable = true
-        row.isFocusable = true
-        row.setOnClickListener {
-            launchApp(app)
+
+        val pinBtn = row.findViewById<ImageButton>(R.id.suggested_pin_btn)
+        val pkg = app.packageName
+        val updatePinTint = {
+            val pinned = pkg != null && PinnedPrefs.isPinned(ctx, pkg)
+            pinBtn.setColorFilter(
+                ContextCompat.getColor(
+                    ctx,
+                    if (pinned) R.color.accent_blue else R.color.text_gray
+                )
+            )
+            pinBtn.contentDescription = getString(if (pinned) R.string.unpin_app else R.string.pin_app)
+        }
+        updatePinTint()
+
+        pinBtn.setOnClickListener {
+            if (pkg == null) return@setOnClickListener
+            if (PinnedPrefs.isPinned(ctx, pkg)) {
+                PinnedPrefs.removePin(ctx, pkg)
+                Toast.makeText(ctx, getString(R.string.app_unpinned, app.label), Toast.LENGTH_SHORT).show()
+            } else {
+                PinnedPrefs.addPin(ctx, pkg)
+                Toast.makeText(ctx, getString(R.string.app_pinned, app.label), Toast.LENGTH_SHORT).show()
+            }
+            loadContent()
+        }
+
+        row.setOnClickListener { launchApp(app) }
+        row.setOnLongClickListener {
+            showContextMenu(app, AppContextSheet.Source.START_SUGGESTED)
+            true
         }
         parent.addView(row)
     }
 
     private fun launchApp(app: PinnedApp) {
-        val intent = app.launchIntent
-        if (intent == null) {
-            toastNotFound()
-            return
-        }
-        try {
-            RecentAppsPrefs.record(requireContext(), app.packageName)
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(intent)
+        if (launchAppSafely(requireContext(), app.launchIntent, app.packageName)) {
             dismiss()
-        } catch (_: Exception) {
-            toastNotFound()
         }
-    }
-
-    private fun toastNotFound() {
-        Toast.makeText(requireContext(), R.string.app_not_found, Toast.LENGTH_SHORT).show()
     }
 
     override fun onStart() {
         super.onStart()
-        // Solid dark sheet (matches system UI) — standard dim.
-        dialog?.window?.let { w ->
-            w.setDimAmount(0.5f)
-        }
+        dialog?.window?.setDimAmount(0.55f)
         dialog?.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)?.let {
             it.layoutParams.height = (resources.displayMetrics.heightPixels * 0.88).toInt()
             it.requestLayout()
-            BottomSheetBehavior.from(it).state = BottomSheetBehavior.STATE_EXPANDED
+            BottomSheetBehavior.from(it).apply {
+                state = BottomSheetBehavior.STATE_EXPANDED
+                skipCollapsed = true
+            }
         }
     }
 }

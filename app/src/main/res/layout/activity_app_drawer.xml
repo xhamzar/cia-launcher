@@ -16,11 +16,12 @@
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="16dp"
-        android:paddingEnd="8dp">
+        android:paddingEnd="6dp">
 
         <ImageView
             android:layout_width="22dp"
             android:layout_height="22dp"
+            android:contentDescription="@null"
             android:src="@drawable/ic_search" />
 
         <EditText
@@ -38,16 +39,24 @@
             android:textColorHint="@color/text_gray"
             android:textSize="16sp" />
 
-        <ImageView
+        <ImageButton
             android:id="@+id/btn_clear_search"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?attr/selectableItemBackgroundBorderless"
-            android:clickable="true"
-            android:focusable="true"
-            android:padding="10dp"
+            android:contentDescription="@string/cancel"
+            android:padding="14dp"
             android:src="@drawable/ic_close"
             android:visibility="gone" />
+
+        <ImageButton
+            android:id="@+id/btn_view_mode"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/drawer_toggle_view"
+            android:padding="13dp"
+            android:src="@drawable/ic_view_grid" />
     </LinearLayout>
 
     <HorizontalScrollView
@@ -109,6 +118,7 @@
                 android:id="@+id/tab_games"
                 android:layout_width="wrap_content"
                 android:layout_height="40dp"
+                android:layout_marginEnd="6dp"
                 android:background="@drawable/bg_pill"
                 android:gravity="center"
                 android:paddingStart="22dp"
@@ -117,16 +127,14 @@
                 android:textColor="@color/text_white"
                 android:textSize="14sp" />
 
-            <ImageView
+            <ImageButton
                 android:id="@+id/btn_hidden_apps"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:layout_gravity="center_vertical"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:clickable="true"
                 android:contentDescription="@string/hidden_apps_title"
-                android:focusable="true"
-                android:padding="9dp"
+                android:padding="12dp"
                 android:src="@drawable/ic_eye"
                 android:visibility="gone" />
         </LinearLayout>
@@ -155,5 +163,20 @@
             android:layout_marginEnd="2dp"
             android:gravity="center_horizontal"
             android:orientation="vertical" />
+
+        <TextView
+            android:id="@+id/alpha_bubble"
+            android:layout_width="64dp"
+            android:layout_height="64dp"
+            android:layout_gravity="end|center_vertical"
+            android:layout_marginEnd="44dp"
+            android:background="@drawable/bg_alpha_bubble"
+            android:elevation="6dp"
+            android:gravity="center"
+            android:text="A"
+            android:textColor="@color/text_white"
+            android:textSize="26sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
     </FrameLayout>
 </com.cia.launcher.DrawerRootLayout>

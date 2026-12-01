@@ -10,6 +10,7 @@
         android:id="@+id/wallpaper"
         android:layout_width="0dp"
         android:layout_height="0dp"
+        android:contentDescription="@null"
         android:scaleType="centerCrop"
         android:src="@drawable/wallpaper"
         app:layout_constraintBottom_toBottomOf="parent"
@@ -17,50 +18,119 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
-    <TextView
-        android:id="@+id/clock"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:fontFamily="sans-serif-light"
-        android:text="23:58"
-        android:textColor="@color/text_white"
-        android:textSize="96sp"
+    <View
+        android:id="@+id/wallpaper_dim"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:alpha="0.15"
+        android:background="#000000"
+        app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent"
-        android:layout_marginTop="110dp" />
+        app:layout_constraintTop_toTopOf="parent" />
 
-    <TextView
-        android:id="@+id/date"
+    <LinearLayout
+        android:id="@+id/clock_header"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="Jum, 10 Oktober"
-        android:textColor="#CCFFFFFF"
-        android:textSize="18sp"
+        android:layout_marginTop="72dp"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/clock"
-        android:layout_marginTop="4dp" />
+        app:layout_constraintTop_toTopOf="parent">
+
+        <TextView
+            android:id="@+id/clock"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="sans-serif-light"
+            android:shadowColor="#99000000"
+            android:shadowDx="0"
+            android:shadowDy="2"
+            android:shadowRadius="8"
+            android:text="23:58"
+            android:textColor="@color/text_white"
+            android:textSize="88sp" />
+
+        <TextView
+            android:id="@+id/date"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:shadowColor="#AA000000"
+            android:shadowDx="0"
+            android:shadowDy="1"
+            android:shadowRadius="5"
+            android:text="Jum, 10 Oktober"
+            android:textColor="#E6FFFFFF"
+            android:textSize="17sp" />
+
+        <LinearLayout
+            android:id="@+id/battery_pill"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_battery_pill"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="4dp">
+
+            <ImageView
+                android:layout_width="14dp"
+                android:layout_height="14dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_battery" />
+
+            <TextView
+                android:id="@+id/battery_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="5dp"
+                android:text="85%"
+                android:textColor="#E6FFFFFF"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/home_shortcuts_grid"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:layout_marginStart="20dp"
+        android:layout_marginTop="20dp"
+        android:layout_marginEnd="20dp"
+        android:layout_marginBottom="16dp"
+        android:clipToPadding="false"
+        android:overScrollMode="never"
+        app:layout_constraintBottom_toTopOf="@id/taskbar"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/clock_header"
+        app:layout_constraintWidth_max="560dp" />
 
     <LinearLayout
         android:id="@+id/taskbar"
         android:layout_width="0dp"
-        android:layout_height="84dp"
-        android:layout_marginStart="24dp"
-        android:layout_marginEnd="24dp"
-        android:layout_marginBottom="30dp"
+        android:layout_height="80dp"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
+        android:layout_marginBottom="24dp"
         android:background="@drawable/bg_taskbar"
         android:gravity="center"
         android:orientation="horizontal"
+        android:paddingHorizontal="10dp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent">
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintWidth_max="520dp">
 
         <ImageButton
             android:id="@+id/btn_start"
-            android:layout_width="60dp"
-            android:layout_height="60dp"
-            android:layout_marginHorizontal="8dp"
+            android:layout_width="54dp"
+            android:layout_height="54dp"
+            android:layout_marginHorizontal="6dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="Start"
             android:padding="4dp"
@@ -69,9 +139,9 @@
 
         <ImageButton
             android:id="@+id/btn_files"
-            android:layout_width="60dp"
-            android:layout_height="60dp"
-            android:layout_marginHorizontal="8dp"
+            android:layout_width="54dp"
+            android:layout_height="54dp"
+            android:layout_marginHorizontal="6dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="File"
             android:padding="4dp"
@@ -80,9 +150,9 @@
 
         <ImageButton
             android:id="@+id/btn_chrome"
-            android:layout_width="60dp"
-            android:layout_height="60dp"
-            android:layout_marginHorizontal="8dp"
+            android:layout_width="54dp"
+            android:layout_height="54dp"
+            android:layout_marginHorizontal="6dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="Chrome"
             android:padding="4dp"
@@ -91,13 +161,25 @@
 
         <ImageButton
             android:id="@+id/btn_camera"
-            android:layout_width="60dp"
-            android:layout_height="60dp"
-            android:layout_marginHorizontal="8dp"
+            android:layout_width="54dp"
+            android:layout_height="54dp"
+            android:layout_marginHorizontal="6dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="Kamera"
             android:padding="4dp"
             android:scaleType="fitCenter"
             android:src="@drawable/ic_camera" />
+
+        <ImageButton
+            android:id="@+id/btn_slot4"
+            android:layout_width="54dp"
+            android:layout_height="54dp"
+            android:layout_marginHorizontal="6dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Pesan"
+            android:padding="4dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_app_generic"
+            android:visibility="gone" />
     </LinearLayout>
 </androidx.constraintlayout.widget.ConstraintLayout>
