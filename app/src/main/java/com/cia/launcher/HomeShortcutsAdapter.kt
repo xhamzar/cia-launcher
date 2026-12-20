@@ -5,6 +5,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 
 class HomeShortcutsAdapter(
@@ -15,9 +16,27 @@ class HomeShortcutsAdapter(
     private val data = mutableListOf<PinnedApp>()
 
     fun submitList(items: List<PinnedApp>) {
+        if (data.size == items.size &&
+            data.indices.all {
+                data[it].packageName == items[it].packageName &&
+                    data[it].label == items[it].label &&
+                    data[it].icon === items[it].icon
+            }
+        ) {
+            return
+        }
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize(): Int = data.size
+            override fun getNewListSize(): Int = items.size
+            override fun areItemsTheSame(oldPos: Int, newPos: Int): Boolean =
+                data[oldPos].packageName == items[newPos].packageName
+            override fun areContentsTheSame(oldPos: Int, newPos: Int): Boolean =
+                data[oldPos].label == items[newPos].label &&
+                    data[oldPos].icon === items[newPos].icon
+        })
         data.clear()
         data.addAll(items)
-        notifyDataSetChanged()
+        diff.dispatchUpdatesTo(this)
     }
 
     class Holder(v: View) : RecyclerView.ViewHolder(v) {

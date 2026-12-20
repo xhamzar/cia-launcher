@@ -10,7 +10,6 @@ import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
 import android.os.Looper
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -59,6 +58,17 @@ class MainActivity : AppCompatActivity() {
     private var wallpaperBitmap: Bitmap? = null
     private var loadedWallpaperUri: String? = null
     private var wallpaperLoadedOnce = false
+
+    // Lightweight state keys prevent redundant background re-resolution on every Home resume.
+    private var lastTaskbarKey: String? = null
+    private var lastShortcutsKey: String? = null
+    private var lastClock24h: Boolean? = null
+
+    private val idLocale = Locale("in", "ID")
+    private val clock24Format = SimpleDateFormat("HH:mm", idLocale)
+    private val clock12Format = SimpleDateFormat("hh:mm a", idLocale)
+    private val dateFormat = SimpleDateFormat("EEEE, d MMMM", idLocale)
+    private val reusableDate = Date()
 
     private val pickWallpaper =
         registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -112,17 +122,12 @@ class MainActivity : AppCompatActivity() {
         )
     )
 
-    private val handler = Handler(Looper.getMainLooper())
-    private val tick = object : Runnable {
-        override fun run() {
-            updateClock()
-            handler.postDelayed(this, 5000)
-        }
-    }
-
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            AppRepository.invalidate()
+            val pkg = intent?.data?.schemeSpecificPart
+            AppRepository.invalidate(pkg)
+            lastTaskbarKey = null
+            lastShortcutsKey = null
             setupTaskbarIcons()
             loadHomeShortcuts()
         }
@@ -134,11 +139,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val timeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            updateClock()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
+        // Remove default window background to avoid full-screen overdraw behind wallpaperView.
+        window.setBackgroundDrawable(null)
         setContentView(R.layout.activity_main)
 
         clockHeader = findViewById(R.id.clock_header)
@@ -161,6 +174,7 @@ class MainActivity : AppCompatActivity() {
             onLongClick = { app -> showHomeShortcutMenu(app) }
         )
         homeShortcutsGrid.layoutManager = GridLayoutManager(this, 4)
+        homeShortcutsGrid.setItemViewCacheSize(16)
         homeShortcutsGrid.adapter = homeShortcutsAdapter
 
         findViewById<ImageButton>(R.id.btn_start).setOnClickListener {
@@ -171,6 +185,14 @@ class MainActivity : AppCompatActivity() {
         loadWallpaper()
         setupTaskbarIcons()
         loadHomeShortcuts()
+
+        // Warm PackageManager snapshot during idle time so first Start Menu / Drawer tap is instant.
+        Looper.myQueue().addIdleHandler {
+            lifecycleScope.launch(Dispatchers.IO) {
+                AppRepository.prewarm(packageManager)
+            }
+            false
+        }
     }
 
     override fun onStart() {
@@ -183,6 +205,12 @@ class MainActivity : AppCompatActivity() {
         }
         registerReceiver(packageReceiver, pkgFilter)
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val timeFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        registerReceiver(timeReceiver, timeFilter)
     }
 
     override fun onStop() {
@@ -194,16 +222,19 @@ class MainActivity : AppCompatActivity() {
             unregisterReceiver(batteryReceiver)
         } catch (_: Exception) {
         }
+        try {
+            unregisterReceiver(timeReceiver)
+        } catch (_: Exception) {
+        }
         super.onStop()
     }
 
     override fun onResume() {
         super.onResume()
-        handler.removeCallbacks(tick)
-        tick.run()
-        AppRepository.invalidate()
+        updateClock()
         applyWallpaperDim()
         updateBatteryStatus()
+        // Only reload taskbar/shortcuts if packages or prefs actually changed.
         setupTaskbarIcons()
         loadHomeShortcuts()
         loadWallpaper()
@@ -211,7 +242,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        handler.removeCallbacks(tick)
         taskbarJob?.cancel()
         homeShortcutsJob?.cancel()
     }
@@ -237,12 +267,18 @@ class MainActivity : AppCompatActivity() {
             val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
 
             (clockHeader.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
-                lp.topMargin = sb + baseClockTop
-                clockHeader.layoutParams = lp
+                val target = sb + baseClockTop
+                if (lp.topMargin != target) {
+                    lp.topMargin = target
+                    clockHeader.layoutParams = lp
+                }
             }
             (taskbarView.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
-                lp.bottomMargin = nav + baseTaskbarBottom
-                taskbarView.layoutParams = lp
+                val target = nav + baseTaskbarBottom
+                if (lp.bottomMargin != target) {
+                    lp.bottomMargin = target
+                    taskbarView.layoutParams = lp
+                }
             }
             insets
         }
@@ -300,8 +336,6 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        // Empty areas of homeShortcutsGrid handle gestures/long-press directly and consume
-        // the event so homeRoot doesn't double-fire GestureDetector. Child items keep clicks/long-presses.
         var touchStartedOnEmpty = false
         homeShortcutsGrid.setOnTouchListener { v, event ->
             if (event.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -349,11 +383,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadHomeShortcuts() {
+        val key = "${AppRepository.dataVersion}|${HomeShortcutsPrefs.version}|${HiddenAppsPrefs.version}"
+        if (key == lastShortcutsKey) return
+        lastShortcutsKey = key
+
         homeShortcutsJob?.cancel()
         homeShortcutsJob = lifecycleScope.launch {
             val pm = packageManager
             val hidden = HiddenAppsPrefs.getHidden(this@MainActivity)
             val pkgs = HomeShortcutsPrefs.getShortcuts(this@MainActivity)
+            if (pkgs.isEmpty()) {
+                homeShortcutsAdapter.submitList(emptyList())
+                return@launch
+            }
             val apps = withContext(Dispatchers.IO) {
                 AppRepository.resolveMultiple(pm, pkgs, hidden)
             }
@@ -369,14 +411,19 @@ class MainActivity : AppCompatActivity() {
             source = AppContextSheet.Source.HOME_SHORTCUT
         )
         sheet.onChanged = {
+            lastShortcutsKey = null
             loadHomeShortcuts()
         }
         sheet.show(supportFragmentManager, "app_context")
     }
 
     private fun setupTaskbarIcons() {
-        taskbarJob?.cancel()
         val slotCount = LauncherPrefs.getTaskbarSlotCount(this)
+        val key = "${AppRepository.dataVersion}|${TaskbarPrefs.version}|${HiddenAppsPrefs.version}|$slotCount"
+        if (key == lastTaskbarKey) return
+        lastTaskbarKey = key
+
+        taskbarJob?.cancel()
         val activeSlots = slots.take(slotCount)
         if (slotCount < slots.size) {
             findViewById<ImageButton>(R.id.btn_slot4).visibility = View.GONE
@@ -428,9 +475,11 @@ class MainActivity : AppCompatActivity() {
         sheet.onTaskbarChange = { showAppPickerForSlot(slot) }
         sheet.onTaskbarReset = {
             TaskbarPrefs.clearCustomPackage(this, slot.prefKey)
+            lastTaskbarKey = null
             setupTaskbarIcons()
         }
         sheet.onChanged = {
+            lastShortcutsKey = null
             loadHomeShortcuts()
         }
         sheet.show(supportFragmentManager, "app_context")
@@ -438,8 +487,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun showAppPickerForSlot(slot: TaskbarSlot) {
         val dialog = AppPickerDialog()
-        dialog.onAppPicked = { packageName ->
+        dialog.onAppPicked = { packageName, _ ->
             TaskbarPrefs.setCustomPackage(this, slot.prefKey, packageName)
+            lastTaskbarKey = null
             setupTaskbarIcons()
         }
         dialog.show(supportFragmentManager, "app_picker")
@@ -447,10 +497,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun showAddHomeShortcutPicker() {
         val dialog = AppPickerDialog()
-        dialog.onAppPicked = { packageName ->
-            val label = AppRepository.resolveCustom(packageManager, packageName)?.label ?: packageName
+        dialog.onAppPicked = { packageName, label ->
             when (HomeShortcutsPrefs.addShortcut(this, packageName)) {
                 HomeShortcutsPrefs.AddResult.ADDED -> {
+                    lastShortcutsKey = null
                     loadHomeShortcuts()
                     Toast.makeText(
                         this,
@@ -531,7 +581,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyWallpaperDim() {
-        wallpaperDimView.alpha = LauncherPrefs.getWallpaperDim(this) / 100f
+        val targetAlpha = LauncherPrefs.getWallpaperDim(this) / 100f
+        if (wallpaperDimView.alpha != targetAlpha) {
+            wallpaperDimView.alpha = targetAlpha
+        }
     }
 
     private fun loadWallpaper() {
@@ -560,6 +613,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Decode wallpaper in RGB_565 (50% less RAM, faster GPU upload — wallpapers are opaque). */
     private fun decodeWallpaper(uriStr: String): Bitmap? {
         return try {
             val uri = Uri.parse(uriStr)
@@ -577,7 +631,10 @@ class MainActivity : AppCompatActivity() {
             while (w / (sample * 2) >= targetW && h / (sample * 2) >= targetH) {
                 sample *= 2
             }
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
             contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, opts)
             }
@@ -587,24 +644,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateClock() {
-        val id = Locale("in", "ID")
-        val now = Date()
-        val pattern = if (LauncherPrefs.isClock24h(this)) "HH:mm" else "hh:mm a"
-        clockView.text = SimpleDateFormat(pattern, id).format(now)
-        dateView.text = SimpleDateFormat("EEEE, d MMMM", id).format(now)
+        val is24h = LauncherPrefs.isClock24h(this)
+        reusableDate.time = System.currentTimeMillis()
+        val timeText = (if (is24h) clock24Format else clock12Format).format(reusableDate)
+        if (clockView.text != timeText || lastClock24h != is24h) {
+            clockView.text = timeText
+            lastClock24h = is24h
+        }
+        val dateText = dateFormat.format(reusableDate)
+        if (dateView.text != dateText) {
+            dateView.text = dateText
+        }
     }
 
     private fun updateBatteryStatus() {
         if (!LauncherPrefs.isShowBattery(this)) {
-            batteryPill.visibility = View.GONE
+            if (batteryPill.visibility != View.GONE) batteryPill.visibility = View.GONE
             return
         }
         val label = SystemActionsHelper.getBatteryLabel(this)
         if (label == null) {
-            batteryPill.visibility = View.GONE
+            if (batteryPill.visibility != View.GONE) batteryPill.visibility = View.GONE
         } else {
-            batteryPill.visibility = View.VISIBLE
-            batteryText.text = label
+            if (batteryPill.visibility != View.VISIBLE) batteryPill.visibility = View.VISIBLE
+            if (batteryText.text != label) batteryText.text = label
         }
     }
 

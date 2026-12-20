@@ -1,11 +1,17 @@
 package com.cia.launcher
 
+import android.content.pm.PackageManager
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed class DrawerItem {
     data class Section(val letter: Char) : DrawerItem()
@@ -16,15 +22,47 @@ sealed class DrawerItem {
 class DrawerAdapter(
     private val onAppClick: (AppEntry) -> Unit,
     private val onAppLongClick: (AppEntry) -> Unit = {},
-    private val onSuggestionClick: (String) -> Unit
+    private val onSuggestionClick: (String) -> Unit,
+    private val iconScope: CoroutineScope? = null
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var items: List<DrawerItem> = emptyList()
     var isGridMode: Boolean = false
 
     fun submit(newItems: List<DrawerItem>) {
+        if (items.size == newItems.size && items == newItems) return
+        val oldList = items
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize(): Int = oldList.size
+            override fun getNewListSize(): Int = newItems.size
+            override fun areItemsTheSame(oldPos: Int, newPos: Int): Boolean {
+                val a = oldList[oldPos]
+                val b = newItems[newPos]
+                return when {
+                    a is DrawerItem.Section && b is DrawerItem.Section -> a.letter == b.letter
+                    a is DrawerItem.App && b is DrawerItem.App ->
+                        a.entry.packageName == b.entry.packageName
+                    a is DrawerItem.Suggestion && b is DrawerItem.Suggestion ->
+                        a.query == b.query && a.text == b.text
+                    else -> false
+                }
+            }
+            override fun areContentsTheSame(oldPos: Int, newPos: Int): Boolean {
+                val a = oldList[oldPos]
+                val b = newItems[newPos]
+                return when {
+                    a is DrawerItem.Section && b is DrawerItem.Section -> a.letter == b.letter
+                    a is DrawerItem.App && b is DrawerItem.App ->
+                        a.showSubtitle == b.showSubtitle &&
+                            a.entry.label == b.entry.label &&
+                            a.entry.packageName == b.entry.packageName
+                    a is DrawerItem.Suggestion && b is DrawerItem.Suggestion -> a == b
+                    else -> false
+                }
+            }
+        })
         items = newItems
-        notifyDataSetChanged()
+        diff.dispatchUpdatesTo(this)
     }
 
     fun sectionPositionFor(letter: Char): Int? {
@@ -54,8 +92,10 @@ class DrawerAdapter(
         when (val it = items[position]) {
             is DrawerItem.Section -> (holder as SectionHolder).bind(it.letter)
             is DrawerItem.App -> when (holder) {
-                is GridAppHolder -> holder.bind(it.entry, onAppClick, onAppLongClick)
-                is AppHolder -> holder.bind(it.entry, it.showSubtitle, onAppClick, onAppLongClick)
+                is GridAppHolder -> holder.bind(it.entry, onAppClick, onAppLongClick, iconScope)
+                is AppHolder -> holder.bind(
+                    it.entry, it.showSubtitle, onAppClick, onAppLongClick, iconScope
+                )
             }
             is DrawerItem.Suggestion ->
                 (holder as SuggestionHolder).bind(it, onSuggestionClick)
@@ -79,9 +119,10 @@ class DrawerAdapter(
             entry: AppEntry,
             showSubtitle: Boolean,
             onClick: (AppEntry) -> Unit,
-            onLongClick: (AppEntry) -> Unit = {}
+            onLongClick: (AppEntry) -> Unit = {},
+            iconScope: CoroutineScope? = null
         ) {
-            icon.setImageDrawable(entry.icon)
+            bindAppIcon(icon, entry, iconScope)
             name.text = entry.label
             subtitle.visibility = if (showSubtitle) View.VISIBLE else View.GONE
             itemView.setOnClickListener { onClick(entry) }
@@ -98,9 +139,10 @@ class DrawerAdapter(
         fun bind(
             entry: AppEntry,
             onClick: (AppEntry) -> Unit,
-            onLongClick: (AppEntry) -> Unit = {}
+            onLongClick: (AppEntry) -> Unit = {},
+            iconScope: CoroutineScope? = null
         ) {
-            icon.setImageDrawable(entry.icon)
+            bindAppIcon(icon, entry, iconScope)
             icon.contentDescription = entry.label
             name.text = entry.label
             itemView.setOnClickListener { onClick(entry) }
@@ -116,6 +158,7 @@ class DrawerAdapter(
         private val name: TextView = v.findViewById(R.id.app_name)
         private val subtitle: TextView = v.findViewById(R.id.app_subtitle)
         fun bind(s: DrawerItem.Suggestion, onClick: (String) -> Unit) {
+            icon.tag = null
             icon.setImageResource(R.drawable.ic_search)
             name.text = s.text
             subtitle.text = s.sub
@@ -129,5 +172,27 @@ class DrawerAdapter(
         const val TYPE_APP_LIST = 1
         const val TYPE_SUGGESTION = 2
         const val TYPE_APP_GRID = 3
+
+        /** Instant cache-hit icon bind, falling back to non-blocking background decode with tag guard. */
+        fun bindAppIcon(iconView: ImageView, entry: AppEntry, scope: CoroutineScope?) {
+            val pkg = entry.packageName
+            iconView.tag = pkg
+            val immediate = entry.icon ?: AppRepository.getCachedIcon(pkg)
+            if (immediate != null) {
+                iconView.setImageDrawable(immediate)
+                return
+            }
+            iconView.setImageResource(R.drawable.ic_app_generic)
+            val s = scope ?: return
+            val pm: PackageManager = iconView.context.packageManager
+            s.launch {
+                val loaded = withContext(Dispatchers.IO) {
+                    AppRepository.loadIcon(pm, pkg)
+                }
+                if (loaded != null && iconView.tag == pkg) {
+                    iconView.setImageDrawable(loaded)
+                }
+            }
+        }
     }
 }

@@ -8,9 +8,10 @@ import android.graphics.drawable.Drawable
 data class AppEntry(
     val label: String,
     val packageName: String,
-    val icon: Drawable,
+    val icon: Drawable?,
     val launchIntent: Intent?,
-    val category: Int = AppRepository.TAB_ALL
+    val category: Int = AppRepository.TAB_ALL,
+    val lowerLabel: String = label.lowercase()
 )
 
 /** A slot on the Start Menu pinned grid, Taskbar, or Home Screen. */

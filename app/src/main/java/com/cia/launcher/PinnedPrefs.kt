@@ -4,29 +4,46 @@ import android.content.Context
 import org.json.JSONArray
 
 /**
- * Persists the user's pinned apps as an ordered list of package names.
- * Null (never set) = first run; the caller should compute defaults from
- * the installed apps and save them via [setPinned].
+ * In-memory cached ordered list of pinned app package names.
+ * Null (never set) = first run; the caller computes defaults and saves via [setPinned].
  */
 object PinnedPrefs {
 
     private const val PREFS = "pinned_prefs"
     private const val KEY = "pinned_pkgs_json"
 
+    @Volatile
+    private var loaded = false
+
+    @Volatile
+    private var cache: List<String>? = null
+
+    @Volatile
+    var version: Long = 0L
+        private set
+
     fun getPinned(context: Context): List<String>? {
+        if (loaded) return cache
         val json = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY, null) ?: return null
-        return try {
+            .getString(KEY, null)
+        val parsed = if (json == null) null else try {
             val arr = JSONArray(json)
             List(arr.length()) { i -> arr.getString(i) }
         } catch (_: Exception) {
             null
         }
+        cache = parsed
+        loaded = true
+        return parsed
     }
 
     fun setPinned(context: Context, pkgs: List<String>) {
+        val copy = pkgs.toList()
+        cache = copy
+        loaded = true
+        version++
         val arr = JSONArray()
-        for (p in pkgs) arr.put(p)
+        for (p in copy) arr.put(p)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY, arr.toString())

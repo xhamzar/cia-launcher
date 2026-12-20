@@ -24,11 +24,17 @@ object AppShortcutsHelper {
     fun loadShortcuts(
         context: Context,
         packageName: String,
-        limit: Int = 4
+        limit: Int = 4,
+        hasPermission: Boolean? = null
     ): List<AppShortcutItem> {
         val la = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
             ?: return emptyList()
-        if (!hasHostPermission(context)) return emptyList()
+        val allowed = hasPermission ?: try {
+            la.hasShortcutHostPermission()
+        } catch (_: Exception) {
+            false
+        }
+        if (!allowed) return emptyList()
         return try {
             val query = LauncherApps.ShortcutQuery().apply {
                 setPackage(packageName)

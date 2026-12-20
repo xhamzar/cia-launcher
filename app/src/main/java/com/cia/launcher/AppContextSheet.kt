@@ -80,28 +80,31 @@ class AppContextSheet : BottomSheetDialogFragment() {
 
         nameView.text = labelArg
         pkgView.text = packageNameArg
+        // Instant paint from memory cache to prevent icon flash.
+        AppRepository.getCachedIcon(packageNameArg)?.let { iconView.setImageDrawable(it) }
+
         infoBtn.setOnClickListener {
             openAppInfo(ctx, packageNameArg)
             dismiss()
         }
 
-        // Load real app icon + native App Shortcuts off main thread.
+        // Single background pass for icon (if missing) + permission check + shortcuts.
         viewLifecycleOwner.lifecycleScope.launch {
-            val resolved = withContext(Dispatchers.IO) {
-                AppRepository.resolveCustom(ctx.packageManager, packageNameArg)
+            val result = withContext(Dispatchers.IO) {
+                val icon = AppRepository.getCachedIcon(packageNameArg)
+                    ?: AppRepository.loadIcon(ctx.packageManager, packageNameArg)
+                val hasPerm = AppShortcutsHelper.hasHostPermission(ctx)
+                val shortcuts = if (hasPerm) {
+                    AppShortcutsHelper.loadShortcuts(ctx, packageNameArg, hasPermission = true)
+                } else {
+                    emptyList()
+                }
+                Triple(icon, hasPerm, shortcuts)
             }
             if (!isAdded) return@launch
-            if (resolved != null) {
-                iconView.setImageDrawable(resolved.icon)
-                nameView.text = resolved.label
-            }
+            val (icon, hasPerm, shortcuts) = result
+            if (icon != null) iconView.setImageDrawable(icon)
 
-            val hasPerm = AppShortcutsHelper.hasHostPermission(ctx)
-            val shortcuts = withContext(Dispatchers.IO) {
-                if (hasPerm) AppShortcutsHelper.loadShortcuts(ctx, packageNameArg)
-                else emptyList()
-            }
-            if (!isAdded) return@launch
             if (shortcuts.isNotEmpty()) {
                 shortcutsGroup.visibility = View.VISIBLE
                 shortcutsHint.visibility = View.GONE
@@ -182,7 +185,6 @@ class AppContextSheet : BottomSheetDialogFragment() {
             }
         }
 
-        // Pin / Unpin from Start
         val isPinned = PinnedPrefs.isPinned(ctx, packageNameArg)
         addResRow(
             container,
@@ -200,7 +202,6 @@ class AppContextSheet : BottomSheetDialogFragment() {
             dismiss()
         }
 
-        // Add / Remove Home Shortcut
         val onHome = HomeShortcutsPrefs.contains(ctx, packageNameArg)
         addResRow(
             container,

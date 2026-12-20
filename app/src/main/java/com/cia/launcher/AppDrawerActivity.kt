@@ -54,13 +54,17 @@ class AppDrawerActivity : AppCompatActivity() {
     private var currentTab = AppRepository.TAB_ALL
     private var query = ""
     private var gridMode = false
+    private var appliedUseGrid: Boolean? = null
+    private var lastLoadedVersion: Long = -1L
 
     private val tabViews = mutableListOf<TextView>()
     private val alphaLetters = listOf('#') + ('A'..'Z')
+    private val alphaViews = ArrayList<TextView>(27)
+    private var lastAlphaLetter: Char = ' '
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            AppRepository.invalidate()
+            AppRepository.invalidate(intent?.data?.schemeSpecificPart)
             reloadApps()
         }
     }
@@ -112,10 +116,13 @@ class AppDrawerActivity : AppCompatActivity() {
         adapter = DrawerAdapter(
             onAppClick = { launchApp(it) },
             onAppLongClick = { showContextMenu(it) },
-            onSuggestionClick = { webSearch(it) }
+            onSuggestionClick = { webSearch(it) },
+            iconScope = lifecycleScope
         )
         gridMode = LauncherPrefs.isDrawerGridMode(this)
         updateLayoutManagerAndIcon()
+        appList.setHasFixedSize(true)
+        appList.setItemViewCacheSize(24)
         appList.adapter = adapter
 
         viewModeBtn.setOnClickListener {
@@ -161,21 +168,28 @@ class AppDrawerActivity : AppCompatActivity() {
             }
         }
 
-        buildAlphaIndex(emptySet())
+        // Build the 27 A-Z TextViews ONCE — future filter updates only swap colors.
+        initAlphaIndexOnce()
 
-        lifecycleScope.launch {
-            val apps = withContext(Dispatchers.IO) { AppRepository.loadAll(packageManager) }
-            allApps = apps
+        // Instant zero-wait paint when snapshot is already warm (pre-warmed by Home).
+        AppRepository.peekCachedEntries()?.let { cached ->
+            allApps = cached
+            lastLoadedVersion = AppRepository.dataVersion
             applyFilter()
         }
+        // Verify freshness off the main thread (via getChangedPackages — <1ms if unchanged).
+        reloadApps()
     }
 
     private fun updateLayoutManagerAndIcon() {
         val useGrid = gridMode && query.trim().isEmpty()
-        adapter.isGridMode = useGrid
         viewModeBtn.setImageResource(
             if (gridMode) R.drawable.ic_view_list else R.drawable.ic_view_grid
         )
+        if (appliedUseGrid == useGrid) return
+        appliedUseGrid = useGrid
+        adapter.isGridMode = useGrid
+
         val density = resources.displayMetrics.density
         val padStart = (8 * density).toInt()
         val padEnd = ((if (useGrid || query.trim().isNotEmpty()) 8 else 36) * density).toInt()
@@ -196,9 +210,12 @@ class AppDrawerActivity : AppCompatActivity() {
         if (latestGridMode != gridMode) {
             gridMode = latestGridMode
             updateLayoutManagerAndIcon()
+            applyFilter()
         }
         updateHiddenButton()
-        if (::adapter.isInitialized) reloadApps()
+        if (lastLoadedVersion != AppRepository.dataVersion) {
+            reloadApps()
+        }
     }
 
     override fun onStart() {
@@ -231,9 +248,14 @@ class AppDrawerActivity : AppCompatActivity() {
 
     private fun reloadApps() {
         lifecycleScope.launch {
-            val apps = withContext(Dispatchers.IO) { AppRepository.loadAll(packageManager) }
+            val (apps, version) = withContext(Dispatchers.IO) {
+                val list = AppRepository.loadAllFast(packageManager)
+                list to AppRepository.dataVersion
+            }
+            if (version == lastLoadedVersion && allApps.isNotEmpty()) return@launch
+            lastLoadedVersion = version
             allApps = apps
-            if (::adapter.isInitialized) applyFilter()
+            applyFilter()
         }
     }
 
@@ -244,31 +266,33 @@ class AppDrawerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        try {
-            if (::adapter.isInitialized) adapter.submit(emptyList())
-        } catch (_: Exception) {
-        }
         allApps = emptyList()
         super.onDestroy()
     }
 
     private fun selectTab(tab: Int) {
+        if (currentTab == tab) return
         currentTab = tab
         tabViews.forEachIndexed { i, tv ->
             tv.background = ContextCompat.getDrawable(
                 this,
                 if (i == tab) R.drawable.bg_pill_selected else R.drawable.bg_pill
             )
-            tv.setTypeface(null, if (i == tab) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+            tv.setTypeface(
+                null,
+                if (i == tab) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL
+            )
         }
         applyFilter()
     }
 
     private fun applyFilter() {
         val hidden = HiddenAppsPrefs.getHidden(this)
-        var list = allApps.filter { it.packageName !in hidden }
-        if (currentTab != AppRepository.TAB_ALL) {
-            list = list.filter { AppRepository.categoryOf(it) == currentTab }
+        val filteredByHidden = if (hidden.isEmpty()) allApps else allApps.filter { it.packageName !in hidden }
+        val list = if (currentTab == AppRepository.TAB_ALL) {
+            filteredByHidden
+        } else {
+            filteredByHidden.filter { it.category == currentTab }
         }
         val q = query.trim()
         if (q.isEmpty()) {
@@ -277,15 +301,19 @@ class AppDrawerActivity : AppCompatActivity() {
                 alphaIndex.visibility = View.GONE
                 alphaBubble.visibility = View.GONE
             } else {
-                adapter.submit(buildSections(list))
+                val (sections, presentLetters) = buildSectionsAndLetters(list)
+                adapter.submit(sections)
                 alphaIndex.visibility = View.VISIBLE
-                buildAlphaIndex(list.map { sectionLetterOf(it.label) }.toSet())
+                updateAlphaIndexColors(presentLetters)
             }
         } else {
             val lq = q.lowercase()
-            val matches = list.filter { it.label.lowercase().contains(lq) }
             val items = mutableListOf<DrawerItem>()
-            matches.forEach { items.add(DrawerItem.App(it, showSubtitle = true)) }
+            for (entry in list) {
+                if (entry.lowerLabel.contains(lq)) {
+                    items.add(DrawerItem.App(entry, showSubtitle = true))
+                }
+            }
             items.add(DrawerItem.Suggestion("$q - Pencarian Google", "Pencarian", q))
             items.add(DrawerItem.Suggestion("$q download", "Pencarian", "$q download"))
             items.add(DrawerItem.Suggestion("$q apk", "Pencarian", "$q apk"))
@@ -300,32 +328,35 @@ class AppDrawerActivity : AppCompatActivity() {
         return if (c.isLetter()) c else '#'
     }
 
-    private fun buildSections(list: List<AppEntry>): List<DrawerItem> {
-        val out = mutableListOf<DrawerItem>()
+    private fun buildSectionsAndLetters(list: List<AppEntry>): Pair<List<DrawerItem>, Set<Char>> {
+        val out = ArrayList<DrawerItem>(list.size + 26)
+        val present = HashSet<Char>(26)
         var last = ' '
         for (e in list) {
             val letter = sectionLetterOf(e.label)
             if (letter != last) {
                 out.add(DrawerItem.Section(letter))
+                present.add(letter)
                 last = letter
             }
             out.add(DrawerItem.App(e))
         }
-        return out
+        return out to present
     }
 
-    private fun buildAlphaIndex(present: Set<Char>) {
+    private fun initAlphaIndexOnce() {
         alphaIndex.removeAllViews()
-        val accent = ContextCompat.getColor(this, R.color.accent_blue)
+        alphaViews.clear()
         val dim = Color.parseColor("#4A4F5A")
         for (c in alphaLetters) {
             val tv = TextView(this).apply {
                 text = c.toString()
                 textSize = 11f
-                setTextColor(if (present.contains(c)) accent else dim)
+                setTextColor(dim)
                 gravity = Gravity.CENTER
                 setPadding(0, 3, 0, 3)
             }
+            alphaViews.add(tv)
             alphaIndex.addView(tv)
         }
         alphaIndex.setOnTouchListener { v, ev ->
@@ -334,19 +365,35 @@ class AppDrawerActivity : AppCompatActivity() {
                     val idx = (ev.y / v.height.coerceAtLeast(1) * alphaLetters.size).toInt()
                         .coerceIn(0, alphaLetters.size - 1)
                     val letter = alphaLetters[idx]
-                    alphaBubble.text = letter.toString()
-                    alphaBubble.visibility = View.VISIBLE
-                    adapter.sectionPositionFor(letter)?.let { pos ->
-                        (appList.layoutManager as? LinearLayoutManager)
-                            ?.scrollToPositionWithOffset(pos, 0)
-                            ?: appList.scrollToPosition(pos)
+                    if (letter != lastAlphaLetter || alphaBubble.visibility != View.VISIBLE) {
+                        lastAlphaLetter = letter
+                        alphaBubble.text = letter.toString()
+                        alphaBubble.visibility = View.VISIBLE
+                        adapter.sectionPositionFor(letter)?.let { pos ->
+                            (appList.layoutManager as? LinearLayoutManager)
+                                ?.scrollToPositionWithOffset(pos, 0)
+                                ?: appList.scrollToPosition(pos)
+                        }
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     alphaBubble.visibility = View.GONE
+                    lastAlphaLetter = ' '
                 }
             }
             true
+        }
+    }
+
+    private fun updateAlphaIndexColors(present: Set<Char>) {
+        val accent = ContextCompat.getColor(this, R.color.accent_blue)
+        val dim = Color.parseColor("#4A4F5A")
+        for (i in alphaLetters.indices) {
+            val tv = alphaViews[i]
+            val targetColor = if (present.contains(alphaLetters[i])) accent else dim
+            if (tv.currentTextColor != targetColor) {
+                tv.setTextColor(targetColor)
+            }
         }
     }
 
@@ -381,7 +428,7 @@ class AppDrawerActivity : AppCompatActivity() {
                         "Terhapus.",
                         Toast.LENGTH_SHORT
                     ).show()
-                    AppRepository.invalidate()
+                    AppRepository.invalidate(intent?.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME))
                     reloadApps()
                 }
                 else -> {

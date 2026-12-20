@@ -23,6 +23,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -37,6 +38,9 @@ class StartMenuSheet : BottomSheetDialogFragment() {
     private lateinit var suggestedEmpty: TextView
     private lateinit var footerHiddenBtn: ImageButton
     private lateinit var footerStatusText: TextView
+
+    private var loadJob: Job? = null
+    private var lastLoadedKey: String? = null
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -60,6 +64,7 @@ class StartMenuSheet : BottomSheetDialogFragment() {
         pinnedEmpty = view.findViewById(R.id.pinned_empty)
         pinnedLayoutManager = GridLayoutManager(ctx, LauncherPrefs.getPinnedColumns(ctx))
         pinnedGrid.layoutManager = pinnedLayoutManager
+        pinnedGrid.setItemViewCacheSize(16)
         pinnedAdapter = PinnedAdapter(
             emptyList(),
             onClick = { app -> launchApp(app) },
@@ -87,7 +92,7 @@ class StartMenuSheet : BottomSheetDialogFragment() {
 
         footerHiddenBtn.setOnClickListener {
             val dialog = HiddenAppsDialog()
-            dialog.onChanged = { loadContent() }
+            dialog.onChanged = { loadContent(force = true) }
             dialog.show(childFragmentManager, "hidden_apps")
         }
         view.findViewById<View>(R.id.footer_btn_drawer).setOnClickListener {
@@ -101,15 +106,16 @@ class StartMenuSheet : BottomSheetDialogFragment() {
         view.findViewById<View>(R.id.footer_profile_btn).setOnClickListener(openSettings)
 
         setupSwipeUpToDrawer(view)
-        loadContent()
+        // Load once here; onResume skips redundant reload via lastLoadedKey.
+        loadContent(force = true)
     }
 
     override fun onResume() {
         super.onResume()
-        loadContent()
+        loadContent(force = false)
     }
 
-    private fun loadContent() {
+    private fun loadContent(force: Boolean) {
         view ?: return
         val ctx = requireContext()
         val desiredCols = LauncherPrefs.getPinnedColumns(ctx)
@@ -117,8 +123,13 @@ class StartMenuSheet : BottomSheetDialogFragment() {
             pinnedLayoutManager.spanCount = desiredCols
         }
 
-        footerHiddenBtn.visibility =
-            if (HiddenAppsPrefs.getHidden(ctx).isEmpty()) View.GONE else View.VISIBLE
+        val stateKey = "${AppRepository.dataVersion}|${PinnedPrefs.version}|" +
+            "${RecentAppsPrefs.version}|${HiddenAppsPrefs.version}|$desiredCols"
+        if (!force && stateKey == lastLoadedKey) return
+        lastLoadedKey = stateKey
+
+        val hidden = HiddenAppsPrefs.getHidden(ctx)
+        footerHiddenBtn.visibility = if (hidden.isEmpty()) View.GONE else View.VISIBLE
 
         val isDefault = SystemActionsHelper.isDefaultLauncher(ctx)
         footerStatusText.setText(
@@ -131,52 +142,91 @@ class StartMenuSheet : BottomSheetDialogFragment() {
             )
         )
 
-        viewLifecycleOwner.lifecycleScope.launch {
+        loadJob?.cancel()
+        loadJob = viewLifecycleOwner.lifecycleScope.launch {
             val pm = ctx.packageManager
-            val hidden = HiddenAppsPrefs.getHidden(ctx)
-
-            var pinnedPkgs = PinnedPrefs.getPinned(ctx)
-            if (pinnedPkgs == null) {
-                pinnedPkgs = withContext(Dispatchers.IO) {
-                    AppRepository.defaultPinnedPkgs(pm)
+            // Single IO hop for both pinned and suggested rows.
+            val (pinned, recent) = withContext(Dispatchers.IO) {
+                var pinnedPkgs = PinnedPrefs.getPinned(ctx)
+                if (pinnedPkgs == null) {
+                    pinnedPkgs = AppRepository.defaultPinnedPkgs(pm)
+                    PinnedPrefs.setPinned(ctx, pinnedPkgs)
                 }
-                PinnedPrefs.setPinned(ctx, pinnedPkgs)
-            }
-
-            val pinned = withContext(Dispatchers.IO) {
-                AppRepository.pinnedApps(pm, pinnedPkgs, hidden)
+                val pinnedList = AppRepository.pinnedApps(pm, pinnedPkgs, hidden)
+                val recentList = AppRepository.recentApps(ctx, pm, hidden)
+                pinnedList to recentList
             }
             if (!isAdded) return@launch
             pinnedAdapter.submitList(pinned)
             pinnedEmpty.visibility = if (pinned.isEmpty()) View.VISIBLE else View.GONE
+            bindSuggestedRows(recent)
+        }
+    }
 
-            val recent = withContext(Dispatchers.IO) {
-                AppRepository.recentApps(ctx, pm, hidden)
-            }
-            if (!isAdded) return@launch
+    /** Reuse existing suggested row views to avoid repeated layout inflation on refresh. */
+    private fun bindSuggestedRows(recent: List<SuggestedApp>) {
+        if (recent.isEmpty()) {
             suggestedList.removeAllViews()
-            if (recent.isEmpty()) {
-                suggestedEmpty.visibility = View.VISIBLE
+            suggestedEmpty.visibility = View.VISIBLE
+            return
+        }
+        suggestedEmpty.visibility = View.GONE
+        val ctx = requireContext()
+        val accentColor = ContextCompat.getColor(ctx, R.color.accent_blue)
+        val grayColor = ContextCompat.getColor(ctx, R.color.text_gray)
+
+        while (suggestedList.childCount > recent.size) {
+            suggestedList.removeViewAt(suggestedList.childCount - 1)
+        }
+
+        recent.forEachIndexed { index, s ->
+            val row = if (index < suggestedList.childCount) {
+                suggestedList.getChildAt(index)
             } else {
-                suggestedEmpty.visibility = View.GONE
-                for (s in recent) {
-                    addSuggested(suggestedList, s.name, s.time, s.app)
+                layoutInflater.inflate(R.layout.item_suggested, suggestedList, false).also {
+                    suggestedList.addView(it)
                 }
+            }
+            row.findViewById<TextView>(R.id.suggested_name).text = s.name
+            row.findViewById<TextView>(R.id.suggested_time).text = s.time
+            row.findViewById<ImageView>(R.id.suggested_icon).setImageDrawable(s.app.icon)
+
+            val pinBtn = row.findViewById<ImageButton>(R.id.suggested_pin_btn)
+            val pkg = s.app.packageName
+            val pinned = pkg != null && PinnedPrefs.isPinned(ctx, pkg)
+            pinBtn.setColorFilter(if (pinned) accentColor else grayColor)
+            pinBtn.contentDescription = getString(if (pinned) R.string.unpin_app else R.string.pin_app)
+
+            pinBtn.setOnClickListener {
+                if (pkg == null) return@setOnClickListener
+                if (PinnedPrefs.isPinned(ctx, pkg)) {
+                    PinnedPrefs.removePin(ctx, pkg)
+                    Toast.makeText(ctx, getString(R.string.app_unpinned, s.app.label), Toast.LENGTH_SHORT).show()
+                } else {
+                    PinnedPrefs.addPin(ctx, pkg)
+                    Toast.makeText(ctx, getString(R.string.app_pinned, s.app.label), Toast.LENGTH_SHORT).show()
+                }
+                loadContent(force = true)
+            }
+
+            row.setOnClickListener { launchApp(s.app) }
+            row.setOnLongClickListener {
+                showContextMenu(s.app, AppContextSheet.Source.START_SUGGESTED)
+                true
             }
         }
     }
 
     private fun showPinPicker() {
         val dialog = AppPickerDialog()
-        dialog.onAppPicked = { pkg ->
+        dialog.onAppPicked = { pkg, label ->
             val ctx = requireContext()
-            val label = AppRepository.resolveCustom(ctx.packageManager, pkg)?.label ?: pkg
             if (PinnedPrefs.isPinned(ctx, pkg)) {
                 Toast.makeText(ctx, getString(R.string.app_pinned, label), Toast.LENGTH_SHORT).show()
             } else {
                 PinnedPrefs.addPin(ctx, pkg)
                 Toast.makeText(ctx, getString(R.string.app_pinned, label), Toast.LENGTH_SHORT).show()
-                loadContent()
+                loadContent(force = true)
             }
         }
         dialog.show(childFragmentManager, "pin_picker")
@@ -189,7 +239,7 @@ class StartMenuSheet : BottomSheetDialogFragment() {
             label = app.label,
             source = source
         )
-        sheet.onChanged = { loadContent() }
+        sheet.onChanged = { loadContent(force = true) }
         sheet.onLaunchTriggered = { dismiss() }
         sheet.show(childFragmentManager, "app_context")
     }
@@ -236,52 +286,6 @@ class StartMenuSheet : BottomSheetDialogFragment() {
         }
         scrollView.setOnTouchListener(touchListener)
         root.findViewById<View>(R.id.pinned_grid)?.setOnTouchListener(touchListener)
-    }
-
-    private fun addSuggested(
-        parent: LinearLayout,
-        name: String,
-        time: String,
-        app: PinnedApp
-    ) {
-        val ctx = requireContext()
-        val row = layoutInflater.inflate(R.layout.item_suggested, parent, false)
-        row.findViewById<TextView>(R.id.suggested_name).text = name
-        row.findViewById<TextView>(R.id.suggested_time).text = time
-        row.findViewById<ImageView>(R.id.suggested_icon).setImageDrawable(app.icon)
-
-        val pinBtn = row.findViewById<ImageButton>(R.id.suggested_pin_btn)
-        val pkg = app.packageName
-        val updatePinTint = {
-            val pinned = pkg != null && PinnedPrefs.isPinned(ctx, pkg)
-            pinBtn.setColorFilter(
-                ContextCompat.getColor(
-                    ctx,
-                    if (pinned) R.color.accent_blue else R.color.text_gray
-                )
-            )
-            pinBtn.contentDescription = getString(if (pinned) R.string.unpin_app else R.string.pin_app)
-        }
-        updatePinTint()
-
-        pinBtn.setOnClickListener {
-            if (pkg == null) return@setOnClickListener
-            if (PinnedPrefs.isPinned(ctx, pkg)) {
-                PinnedPrefs.removePin(ctx, pkg)
-                Toast.makeText(ctx, getString(R.string.app_unpinned, app.label), Toast.LENGTH_SHORT).show()
-            } else {
-                PinnedPrefs.addPin(ctx, pkg)
-                Toast.makeText(ctx, getString(R.string.app_pinned, app.label), Toast.LENGTH_SHORT).show()
-            }
-            loadContent()
-        }
-
-        row.setOnClickListener { launchApp(app) }
-        row.setOnLongClickListener {
-            showContextMenu(app, AppContextSheet.Source.START_SUGGESTED)
-            true
-        }
-        parent.addView(row)
     }
 
     private fun launchApp(app: PinnedApp) {

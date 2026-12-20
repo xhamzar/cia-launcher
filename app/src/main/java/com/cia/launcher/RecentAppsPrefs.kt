@@ -4,9 +4,7 @@ import android.content.Context
 import org.json.JSONArray
 
 /**
- * Tracks recently launched apps for the "Disarankan" (Recommended) section.
- * Stores up to [MAX] package names with timestamps, most-recent-first,
- * deduplicated. The launcher itself is never recorded.
+ * In-memory cached recently launched apps for "Disarankan".
  */
 object RecentAppsPrefs {
 
@@ -16,7 +14,13 @@ object RecentAppsPrefs {
 
     private data class Entry(val packageName: String, val timestamp: Long)
 
-    /** Record a launch. Call from every launch point in the launcher. */
+    @Volatile
+    private var cache: List<Entry>? = null
+
+    @Volatile
+    var version: Long = 0L
+        private set
+
     fun record(context: Context, packageName: String?) {
         if (packageName.isNullOrEmpty()) return
         if (packageName == context.packageName) return
@@ -35,20 +39,22 @@ object RecentAppsPrefs {
     }
 
     fun clearAll(context: Context) {
+        cache = emptyList()
+        version++
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY)
             .apply()
     }
 
-    /** Most-recent-first list of (packageName, timestamp). */
     fun getRecent(context: Context): List<Pair<String, Long>> =
         getEntries(context).map { it.packageName to it.timestamp }
 
     private fun getEntries(context: Context): List<Entry> {
+        cache?.let { return it }
         val json = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY, null) ?: return emptyList()
-        return try {
+            .getString(KEY, null)
+        val parsed = if (json == null) emptyList() else try {
             val arr = JSONArray(json)
             List(arr.length()) { i ->
                 val o = arr.getJSONObject(i)
@@ -57,11 +63,16 @@ object RecentAppsPrefs {
         } catch (_: Exception) {
             emptyList()
         }
+        cache = parsed
+        return parsed
     }
 
     private fun save(context: Context, entries: List<Entry>) {
+        val copy = entries.toList()
+        cache = copy
+        version++
         val arr = JSONArray()
-        for (e in entries) {
+        for (e in copy) {
             val o = org.json.JSONObject()
             o.put("pkg", e.packageName)
             o.put("ts", e.timestamp)
@@ -73,7 +84,6 @@ object RecentAppsPrefs {
             .apply()
     }
 
-    /** Indonesian relative time: "baru saja", "5 menit lalu", "3 jam lalu", "2 hari lalu". */
     fun relativeTime(timestamp: Long): String {
         val diff = System.currentTimeMillis() - timestamp
         val minutes = diff / 60_000

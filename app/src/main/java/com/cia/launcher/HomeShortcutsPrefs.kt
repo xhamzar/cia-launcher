@@ -4,7 +4,7 @@ import android.content.Context
 import org.json.JSONArray
 
 /**
- * Persists app shortcuts placed directly on the home screen canvas.
+ * In-memory cached list of home screen app shortcuts.
  */
 object HomeShortcutsPrefs {
 
@@ -12,20 +12,33 @@ object HomeShortcutsPrefs {
     private const val KEY = "home_shortcuts_json"
     const val MAX_SHORTCUTS = 16
 
+    @Volatile
+    private var cache: List<String>? = null
+
+    @Volatile
+    var version: Long = 0L
+        private set
+
     fun getShortcuts(context: Context): List<String> {
+        cache?.let { return it }
         val json = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY, null) ?: return emptyList()
-        return try {
+            .getString(KEY, null)
+        val parsed = if (json == null) emptyList() else try {
             val arr = JSONArray(json)
             List(arr.length()) { i -> arr.getString(i) }
         } catch (_: Exception) {
             emptyList()
         }
+        cache = parsed
+        return parsed
     }
 
     fun setShortcuts(context: Context, pkgs: List<String>) {
+        val copy = pkgs.take(MAX_SHORTCUTS)
+        cache = copy
+        version++
         val arr = JSONArray()
-        for (p in pkgs.take(MAX_SHORTCUTS)) arr.put(p)
+        for (p in copy) arr.put(p)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY, arr.toString())
@@ -66,6 +79,8 @@ object HomeShortcutsPrefs {
         getShortcuts(context).contains(packageName)
 
     fun clearAll(context: Context) {
+        cache = emptyList()
+        version++
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY)

@@ -5,6 +5,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 
 class PinnedAdapter(
@@ -15,11 +16,27 @@ class PinnedAdapter(
 
     private val data = items.toMutableList()
 
-    /** Replace contents (used when icons finish loading off the main thread). */
     fun submitList(newItems: List<PinnedApp>) {
+        if (data.size == newItems.size &&
+            data.indices.all {
+                data[it].packageName == newItems[it].packageName &&
+                    data[it].label == newItems[it].label
+            }
+        ) {
+            return
+        }
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize(): Int = data.size
+            override fun getNewListSize(): Int = newItems.size
+            override fun areItemsTheSame(oldPos: Int, newPos: Int): Boolean =
+                data[oldPos].packageName == newItems[newPos].packageName
+            override fun areContentsTheSame(oldPos: Int, newPos: Int): Boolean =
+                data[oldPos].label == newItems[newPos].label &&
+                    data[oldPos].icon === newItems[newPos].icon
+        })
         data.clear()
         data.addAll(newItems)
-        notifyDataSetChanged()
+        diff.dispatchUpdatesTo(this)
     }
 
     class Holder(v: View) : RecyclerView.ViewHolder(v) {
@@ -36,6 +53,7 @@ class PinnedAdapter(
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val app = data[position]
         holder.icon.setImageDrawable(app.icon)
+        holder.icon.contentDescription = app.label
         holder.label.text = app.label
         holder.itemView.setOnClickListener { onClick(app) }
         holder.itemView.setOnLongClickListener {

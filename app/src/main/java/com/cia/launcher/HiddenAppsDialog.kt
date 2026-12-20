@@ -10,6 +10,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.DialogFragment
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.Dispatchers
@@ -18,11 +19,9 @@ import kotlinx.coroutines.withContext
 
 /**
  * Minimal dialog listing hidden apps. Tapping one unhides it.
- * Reuses the drawer row layout for a consistent look.
  */
 class HiddenAppsDialog : DialogFragment() {
 
-    /** Called after any unhide so the host can refresh its list. */
     var onChanged: (() -> Unit)? = null
 
     private lateinit var adapter: HiddenAdapter
@@ -36,7 +35,6 @@ class HiddenAppsDialog : DialogFragment() {
         val title = view.findViewById<TextView>(R.id.picker_title)
 
         title.text = getString(R.string.hidden_apps_title)
-        // No search needed for a short hidden list — hide the field.
         search.visibility = View.GONE
 
         emptyView = TextView(requireContext()).apply {
@@ -58,18 +56,21 @@ class HiddenAppsDialog : DialogFragment() {
             loadHidden()
         }
         list.layoutManager = LinearLayoutManager(requireContext())
+        list.setHasFixedSize(true)
         list.adapter = adapter
 
         loadHidden()
 
-        // Overlay the empty-state text centered over the dialog content.
         val container = android.widget.FrameLayout(requireContext()).apply {
             addView(view)
-            addView(emptyView, android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
-                android.view.Gravity.CENTER
-            ))
+            addView(
+                emptyView,
+                android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.CENTER
+                )
+            )
         }
 
         return AlertDialog.Builder(requireContext(), R.style.Theme_CiaLauncher_Dialog)
@@ -78,10 +79,12 @@ class HiddenAppsDialog : DialogFragment() {
     }
 
     private fun loadHidden() {
+        val ctx = requireContext()
+        val hiddenSet = HiddenAppsPrefs.getHidden(ctx)
         lifecycleScope.launch {
             val apps = withContext(Dispatchers.IO) {
-                val pm = requireContext().packageManager
-                HiddenAppsPrefs.getHidden(requireContext()).mapNotNull { pkg ->
+                val pm = ctx.packageManager
+                hiddenSet.mapNotNull { pkg ->
                     AppRepository.resolveCustom(pm, pkg)?.let { pinned ->
                         AppEntry(
                             label = pinned.label,
@@ -92,6 +95,7 @@ class HiddenAppsDialog : DialogFragment() {
                     }
                 }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
             }
+            if (!isAdded) return@launch
             adapter.submit(apps)
             emptyView.visibility = if (apps.isEmpty()) View.VISIBLE else View.GONE
         }
@@ -104,8 +108,17 @@ class HiddenAppsDialog : DialogFragment() {
         private var items: List<AppEntry> = emptyList()
 
         fun submit(newItems: List<AppEntry>) {
+            val old = items
+            val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                override fun getOldListSize(): Int = old.size
+                override fun getNewListSize(): Int = newItems.size
+                override fun areItemsTheSame(o: Int, n: Int): Boolean =
+                    old[o].packageName == newItems[n].packageName
+                override fun areContentsTheSame(o: Int, n: Int): Boolean =
+                    old[o].label == newItems[n].label
+            })
             items = newItems
-            notifyDataSetChanged()
+            diff.dispatchUpdatesTo(this)
         }
 
         override fun onCreateViewHolder(

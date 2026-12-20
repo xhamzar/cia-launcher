@@ -1,5 +1,6 @@
 package com.cia.launcher
 
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -38,57 +39,161 @@ object AppRepository {
 
     private data class SnapApp(
         val label: String,
+        val lowerLabel: String,
         val normLabel: String,
         val packageName: String,
         val resolveInfo: ResolveInfo,
-        val launchIntent: Intent?,
+        val launchIntent: Intent,
         val category: Int
     )
 
     private data class Snapshot(
         val apps: List<SnapApp>,
+        val sortedEntries: List<AppEntry>,
         val byPackage: Map<String, SnapApp>,
-        val capturedAt: Long
+        val capturedAt: Long,
+        val packageSeq: Int
     )
 
-    private const val SNAPSHOT_TTL_MS = 60_000L
+    private const val SNAPSHOT_TTL_MS = 5 * 60_000L
+    private const val ICON_MAX_PX = 112
+
+    private val snapshotLock = Any()
+
+    @Volatile
     private var snapshot: Snapshot? = null
 
-    /** Drawable cache keyed by package name (transparent ARGB_8888, capped size). */
-    private val iconCache = LruCache<String, Drawable>(64)
+    @Volatile
+    var dataVersion: Long = 0L
+        private set
 
-    @Synchronized
-    fun invalidate() {
-        snapshot = null
+    // Byte-bounded icon cache: min(1/16 of heap, 8 MB) — fits ~150-200 small ARGB_8888 icons
+    // without thrashing on every drawer open while staying light on low-RAM phones.
+    private val maxCacheBytes: Int =
+        ((Runtime.getRuntime().maxMemory() / 16L).coerceIn(2L * 1024 * 1024, 8L * 1024 * 1024)).toInt()
+
+    private val iconCache = object : LruCache<String, Drawable>(maxCacheBytes) {
+        override fun sizeOf(key: String, value: Drawable): Int {
+            return if (value is BitmapDrawable && value.bitmap != null) {
+                value.bitmap.allocationByteCount.coerceAtLeast(1024)
+            } else {
+                16 * 1024
+            }
+        }
     }
 
+    /** Force next query to rebuild snapshot. Only call when package changes are known. */
+    fun invalidate(changedPackage: String? = null) {
+        synchronized(snapshotLock) {
+            snapshot = null
+            dataVersion++
+        }
+        synchronized(iconCache) {
+            if (changedPackage != null) {
+                iconCache.remove(changedPackage)
+            } else {
+                iconCache.evictAll()
+            }
+        }
+    }
+
+    /** Fast check via PackageManager.getChangedPackages (API 26+) so we never re-scan needlessly. */
     private fun getSnapshot(pm: PackageManager, force: Boolean = false): Snapshot {
+        val current = snapshot
         val now = SystemClock.uptimeMillis()
-        snapshot?.let { if (!force && now - it.capturedAt < SNAPSHOT_TTL_MS) return it }
-        val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val list = try {
-            pm.queryIntentActivities(main, 0).mapNotNull { ri ->
-                try {
-                    val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty()
-                    if (label.isEmpty()) return@mapNotNull null
-                    val pkg = ri.activityInfo.packageName
-                    val appInfo = ri.activityInfo.applicationInfo
-                    SnapApp(
-                        label = label,
-                        normLabel = normalize(label),
-                        packageName = pkg,
-                        resolveInfo = ri,
-                        launchIntent = pm.getLaunchIntentForPackage(pkg),
-                        category = resolveCategory(pkg, appInfo)
-                    )
+        if (!force && current != null) {
+            if (now - current.capturedAt < SNAPSHOT_TTL_MS) {
+                val changed = try {
+                    pm.getChangedPackages(current.packageSeq)
                 } catch (_: Exception) {
                     null
                 }
+                if (changed == null) {
+                    return current
+                }
+                // Evict only changed packages instead of wiping the whole icon cache.
+                synchronized(iconCache) {
+                    for (pkg in changed.packageNames) iconCache.remove(pkg)
+                }
             }
-        } catch (_: Exception) {
-            emptyList()
         }
-        return Snapshot(list, list.associateBy { it.packageName }, now).also { snapshot = it }
+        synchronized(snapshotLock) {
+            val recheck = snapshot
+            val recheckNow = SystemClock.uptimeMillis()
+            if (!force && recheck != null && recheck !== current &&
+                recheckNow - recheck.capturedAt < SNAPSHOT_TTL_MS
+            ) {
+                return recheck
+            }
+
+            val seq = try {
+                pm.getChangedPackages(0)?.sequenceNumber ?: 0
+            } catch (_: Exception) {
+                0
+            }
+
+            val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val seen = HashSet<String>(128)
+            val list = try {
+                pm.queryIntentActivities(main, 0).mapNotNull { ri ->
+                    try {
+                        val ai = ri.activityInfo ?: return@mapNotNull null
+                        val pkg = ai.packageName
+                        if (!seen.add(pkg)) return@mapNotNull null
+                        val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty()
+                        if (label.isEmpty()) return@mapNotNull null
+                        // Build launch Intent directly instead of 100+ getLaunchIntentForPackage IPC calls.
+                        val launchIntent = Intent(Intent.ACTION_MAIN)
+                            .addCategory(Intent.CATEGORY_LAUNCHER)
+                            .setComponent(ComponentName(pkg, ai.name))
+                            .addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                            )
+                        SnapApp(
+                            label = label,
+                            lowerLabel = label.lowercase(),
+                            normLabel = normalize(label),
+                            packageName = pkg,
+                            resolveInfo = ri,
+                            launchIntent = launchIntent,
+                            category = resolveCategory(pkg, ai.applicationInfo)
+                        )
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+
+            val sortedApps = list.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
+            val sortedEntries = sortedApps.map { s ->
+                AppEntry(
+                    label = s.label,
+                    packageName = s.packageName,
+                    icon = null,
+                    launchIntent = s.launchIntent,
+                    category = s.category,
+                    lowerLabel = s.lowerLabel
+                )
+            }
+            val built = Snapshot(
+                apps = sortedApps,
+                sortedEntries = sortedEntries,
+                byPackage = sortedApps.associateBy { it.packageName },
+                capturedAt = recheckNow,
+                packageSeq = seq
+            )
+            snapshot = built
+            dataVersion++
+            return built
+        }
+    }
+
+    /** Pre-warm snapshot on a background thread so first Start Menu / Drawer open is instant. */
+    fun prewarm(pm: PackageManager) {
+        getSnapshot(pm, force = false)
     }
 
     private fun resolveCategory(packageName: String, appInfo: ApplicationInfo?): Int {
@@ -106,6 +211,17 @@ object AppRepository {
         }
     }
 
+    /** Instant memory-only icon lookup (safe on main thread). */
+    fun getCachedIcon(packageName: String): Drawable? =
+        synchronized(iconCache) { iconCache.get(packageName) }
+
+    /** Load & cache icon for a package name (call on Dispatchers.IO). */
+    fun loadIcon(pm: PackageManager, packageName: String): Drawable? {
+        getCachedIcon(packageName)?.let { return it }
+        val app = getSnapshot(pm).byPackage[packageName] ?: return null
+        return iconFor(pm, app)
+    }
+
     private fun iconFor(pm: PackageManager, app: SnapApp): Drawable {
         synchronized(iconCache) {
             iconCache.get(app.packageName)?.let { return it }
@@ -120,16 +236,16 @@ object AppRepository {
     }
 
     /**
-     * Rasterize/cap drawable to ARGB_8888 (max 144x144) so adaptive/round icons
-     * preserve crisp transparent corners over dark surfaces and wallpaper.
+     * Rasterize/cap drawable to ARGB_8888 (max 112x112) so adaptive/round icons
+     * preserve crisp transparent corners over dark surfaces and wallpaper while
+     * using ~40% less RAM per icon than 144x144.
      */
     private fun Drawable.toCleanCachedDrawable(): Drawable {
-        val maxDim = 144
         if (this is BitmapDrawable && bitmap != null && !bitmap.isRecycled) {
-            if (bitmap.width <= maxDim && bitmap.height <= maxDim) return this
+            if (bitmap.width <= ICON_MAX_PX && bitmap.height <= ICON_MAX_PX) return this
         }
-        val w = (if (intrinsicWidth > 0) intrinsicWidth else 128).coerceAtMost(maxDim)
-        val h = (if (intrinsicHeight > 0) intrinsicHeight else 128).coerceAtMost(maxDim)
+        val w = (if (intrinsicWidth > 0) intrinsicWidth else ICON_MAX_PX).coerceAtMost(ICON_MAX_PX)
+        val h = (if (intrinsicHeight > 0) intrinsicHeight else ICON_MAX_PX).coerceAtMost(ICON_MAX_PX)
         return try {
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
@@ -145,13 +261,14 @@ object AppRepository {
         PinnedApp(designLabel, app.packageName, iconFor(pm, app), app.launchIntent)
 
     private fun normalize(s: String): String =
-        s.lowercase().replace(Regex("[^a-z0-9]"), "")
+        s.lowercase().replace(NON_ALNUM_REGEX, "")
+
+    private val NON_ALNUM_REGEX = Regex("[^a-z0-9]")
 
     fun resolveApp(pm: PackageManager, designLabel: String, vararg pkgs: String): PinnedApp? {
         val snap = getSnapshot(pm)
         for (pkg in pkgs) {
             val app = snap.byPackage[pkg] ?: continue
-            if (app.launchIntent == null) continue
             return toPinned(pm, designLabel, app)
         }
         return null
@@ -166,17 +283,16 @@ object AppRepository {
         if (keys.isEmpty()) return null
         val snap = getSnapshot(pm)
         for (key in keys) {
-            snap.apps.firstOrNull { it.normLabel == key && it.launchIntent != null }
+            snap.apps.firstOrNull { it.normLabel == key }
                 ?.let { return toPinned(pm, designLabel, it) }
         }
         for (key in keys) {
             snap.apps.firstOrNull {
-                it.launchIntent != null &&
-                    (it.normLabel.startsWith(key) || key.startsWith(it.normLabel))
+                it.normLabel.startsWith(key) || key.startsWith(it.normLabel)
             }?.let { return toPinned(pm, designLabel, it) }
         }
         for (key in keys) {
-            snap.apps.firstOrNull { it.launchIntent != null && it.normLabel.contains(key) }
+            snap.apps.firstOrNull { it.normLabel.contains(key) }
                 ?.let { return toPinned(pm, designLabel, it) }
         }
         return null
@@ -194,7 +310,6 @@ object AppRepository {
     fun resolveCustom(pm: PackageManager, packageName: String): PinnedApp? {
         val snap = getSnapshot(pm)
         val app = snap.byPackage[packageName] ?: return null
-        if (app.launchIntent == null) return null
         return toPinned(pm, app.label, app)
     }
 
@@ -285,28 +400,37 @@ object AppRepository {
         return out
     }
 
-    fun loadAll(
+    /**
+     * Fast cached sorted list of apps WITHOUT blocking to decode all icons upfront.
+     * Uncached icons are populated lazily as rows bind (or via [getCachedIcon] immediately).
+     */
+    fun loadAllFast(
         pm: PackageManager,
         hidden: Set<String> = emptySet()
     ): List<AppEntry> {
         val snap = getSnapshot(pm)
-        return snap.apps
-            .filter { it.packageName !in hidden }
-            .map { s ->
-                AppEntry(
-                    label = s.label,
-                    packageName = s.packageName,
-                    icon = iconFor(pm, s),
-                    launchIntent = s.launchIntent,
-                    category = s.category
-                )
-            }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
+        if (hidden.isEmpty()) return snap.sortedEntries
+        return snap.sortedEntries.filter { it.packageName !in hidden }
     }
+
+    /** Instant cached-only list if snapshot is already warm (returns null on cold start). */
+    fun peekCachedEntries(hidden: Set<String> = emptySet()): List<AppEntry>? {
+        val snap = snapshot ?: return null
+        if (hidden.isEmpty()) return snap.sortedEntries
+        return snap.sortedEntries.filter { it.packageName !in hidden }
+    }
+
+    fun loadAll(
+        pm: PackageManager,
+        hidden: Set<String> = emptySet()
+    ): List<AppEntry> = loadAllFast(pm, hidden)
 
     fun categoryOf(entry: AppEntry): Int = entry.category
 
     fun launchIntentFor(pm: PackageManager, vararg pkgs: String): Intent? {
         for (pkg in pkgs) {
+            val snapApp = snapshot?.byPackage?.get(pkg)
+            if (snapApp != null) return snapApp.launchIntent
             try {
                 pm.getLaunchIntentForPackage(pkg)?.let { return it }
             } catch (_: Exception) {
